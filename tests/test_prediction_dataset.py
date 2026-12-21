@@ -81,6 +81,12 @@ class SyntheticTrajectoryDatasetTests(unittest.TestCase):
         data.loc[missing_mask, "visible"] = 0
         validate_dataset(data)
 
+        blank_coordinates = data.copy()
+        blank_coordinates["x"] = blank_coordinates["x"].astype(object)
+        blank_coordinates["y"] = blank_coordinates["y"].astype(object)
+        blank_coordinates.loc[missing_mask, ["x", "y"]] = ""
+        validate_dataset(blank_coordinates)
+
         delivery = data[data["delivery_id"] == 1]
         sequences = create_sliding_windows(delivery)
         frame_count = len(delivery)

@@ -208,7 +208,8 @@ def validate_dataset(
     numeric: dict[str, pd.Series] = {}
     for column in ("delivery_id", "frame", "time_sec", "x", "y", "visible", "bounce", "confidence"):
         converted = pd.to_numeric(data[column], errors="coerce")
-        if (data[column].notna() & converted.isna()).any():
+        blank = data[column].isna() | data[column].astype(str).str.strip().eq("")
+        if ((~blank) & converted.isna()).any():
             raise ValueError(f"{column} values must be numeric or blank")
         numeric[column] = converted
 
