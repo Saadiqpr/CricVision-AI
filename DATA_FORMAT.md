@@ -18,6 +18,9 @@ delivery_id,frame,time_sec,x,y,visible,bounce,confidence
 - `visible` is binary (`0` or `1`); `bounce` is binary when annotated.
 - Real evaluation files may omit `bounce` or leave it blank while bounce
   estimation is pending.
+- A real delivery may mark an estimated bounce on an invisible frame. Keep
+  `x` and `y` blank for that frame; estimated bounce coordinates stored in
+  `bounce_results.json` are not detection ground truth or sequence inputs.
 - `confidence` is between 0 and 1 inclusive, or blank when unavailable.
 - The initial model input sequence is 10 frames; the initial prediction
   horizon is 5 frames.

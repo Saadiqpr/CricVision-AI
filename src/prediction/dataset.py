@@ -187,6 +187,7 @@ def validate_dataset(
     max_frames: int = DEFAULT_MAX_FRAMES,
     expected_deliveries: int | None = None,
     allow_missing_bounce: bool = False,
+    allow_invisible_bounce: bool = False,
 ) -> None:
     """Validate schema, frame timing, visibility, coordinates, and bounce flags.
 
@@ -247,7 +248,7 @@ def validate_dataset(
         raise ValueError("visible coordinates must be within the original video dimensions")
     if not np.isnan(x_values[invisible_rows]).all() or not np.isnan(y_values[invisible_rows]).all():
         raise ValueError("missing detections must have blank x and y coordinates")
-    if ((bounce == 1) & ~visible_rows).any():
+    if not allow_invisible_bounce and ((bounce == 1) & ~visible_rows).any():
         raise ValueError("bounce events must be visible")
 
     confidence = numeric["confidence"]
@@ -327,6 +328,7 @@ def load_real_deliveries(
             min_frames=1,
             max_frames=max(DEFAULT_MAX_FRAMES, metadata["total_frames"]),
             allow_missing_bounce=True,
+            allow_invisible_bounce=True,
         )
         if len(delivery) != metadata["total_frames"]:
             raise ValueError(
@@ -454,6 +456,7 @@ def pad_delivery_sequences(
     height: int = DEFAULT_HEIGHT,
     fps: int = DEFAULT_FPS,
     allow_missing_bounce: bool = False,
+    allow_invisible_bounce: bool = False,
 ) -> dict[str, np.ndarray]:
     """Pad full delivery tracks and return frame/visibility masks.
 
@@ -471,6 +474,7 @@ def pad_delivery_sequences(
         min_frames=1,
         max_frames=max_length,
         allow_missing_bounce=allow_missing_bounce,
+        allow_invisible_bounce=allow_invisible_bounce,
     )
 
     delivery_ids = np.sort(data["delivery_id"].unique()).astype(np.int64)
@@ -576,6 +580,7 @@ def create_real_evaluation_sequences(
                 height=metadata["height"],
                 fps=metadata["fps"],
                 allow_missing_bounce=True,
+                allow_invisible_bounce=True,
             )
         )
 

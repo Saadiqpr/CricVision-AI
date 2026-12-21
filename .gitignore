@@ -3,6 +3,7 @@
 venv/
 __pycache__/
 *.py[cod]
+cricvision_src.zip
 
 # Local configuration and credentials
 .env

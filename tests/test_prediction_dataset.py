@@ -400,6 +400,56 @@ class RealDeliveryIntegrationTests(unittest.TestCase):
             self.assertTrue(plots[2].is_file())
             self.assertTrue(plots[3].is_file())
 
+    def test_invisible_estimated_bounce_keeps_detection_missing_and_is_real_only(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "outputs"
+            delivery_dir = self._write_delivery(
+                root,
+                2,
+                width=640,
+                height=360,
+                fps=30,
+                missing_frames={9},
+                include_bounce=True,
+            )
+            trajectory_path = delivery_dir / "trajectory.csv"
+            trajectory = pd.read_csv(trajectory_path)
+            trajectory.loc[trajectory["frame"] == 9, "bounce"] = 1
+            trajectory.to_csv(trajectory_path, index=False)
+            with (delivery_dir / "bounce_results.json").open(
+                "w", encoding="utf-8"
+            ) as file:
+                json.dump(
+                    {"frame": 9, "estimated_x": 321, "estimated_y": 177},
+                    file,
+                )
+
+            data, metadata = load_real_deliveries(root)
+            bounce_row = data[(data["delivery_id"] == 2) & (data["frame"] == 9)].iloc[0]
+            self.assertEqual(bounce_row["visible"], 0)
+            self.assertEqual(bounce_row["bounce"], 1)
+            self.assertTrue(pd.isna(bounce_row["x"]))
+            self.assertTrue(pd.isna(bounce_row["y"]))
+
+            with self.assertRaisesRegex(ValueError, "bounce events must be visible"):
+                validate_dataset(data, width=640, height=360, fps=30)
+
+            sequences = create_real_evaluation_sequences(data, metadata)
+            first_window = np.flatnonzero(
+                (sequences["delivery_ids"] == 2) & (sequences["start_frames"] == 0)
+            )[0]
+            self.assertFalse(sequences["X_mask"][first_window, 9])
+            np.testing.assert_array_equal(sequences["X"][first_window, 9], [0, 0])
+
+            padded_delivery = np.flatnonzero(
+                sequences["padded_delivery_ids"] == 2
+            )[0]
+            self.assertFalse(sequences["padded_visibility_mask"][padded_delivery, 9])
+            np.testing.assert_array_equal(
+                sequences["padded_coordinates"][padded_delivery, 9],
+                [0, 0],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
