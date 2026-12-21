@@ -1,9 +1,10 @@
 # CricVision AI — Intelligent Cricket Ball Tracking
 
 CricVision AI is a university computer-vision project to track a cricket ball
-through video and predict its short-term trajectory. The starter repository
-defines the shared data contract and team workflow; detection, tracking,
-prediction, and the dashboard are future implementation work.
+through video and predict its short-term trajectory. The repository defines
+the shared data contract, synthetic and real-data sequence pipelines, initial
+recurrent prediction models, and team workflow. Video detection, tracking, and
+the dashboard remain future implementation work.
 
 ## Research question
 
@@ -25,8 +26,9 @@ Ultralytics, Matplotlib, Plotly, Gradio, Jupyter, and ipykernel.
 
 - `src/computer_vision/`: preprocessing, detection, tracking, bounce, and edge
   analysis.
-- `src/prediction/`: trajectory dataset, training, evaluation, and inference.
-- `src/models/`: candidate recurrent and attention-based sequence models.
+- `src/prediction/`: trajectory dataset, masked training, evaluation, and inference.
+- `src/models/`: vanilla RNN and LSTM sequence models; Attention and Transformer
+  models are future work.
 - `src/visualization/`: 2D trajectory, 3D simulation, and LBW visualizations.
 - `notebooks/`: separate CV, deep-learning, and integration workspaces.
 - `data/`: raw and processed data locations plus the shared trajectory example.
@@ -94,6 +96,23 @@ videos, credentials, generated results, or trained model weights.
    `ultralytics` if required.
 5. Save notebooks, metrics, and small reproducible examples back to your
    feature branch. Keep large datasets and model weights out of Git.
+
+### RNN and LSTM training
+
+The existing compressed dataset at
+`data/trajectories/trajectory_sequences.npz` contains `X_*`, `y_*`,
+`X_mask_*`, and `y_mask_*` arrays for training, validation, and testing. Use
+`load_npz_splits` from `src/prediction/train.py` and train each architecture
+with `train_model`; checkpoints, loss history, and comparison plots can be
+saved to mounted Google Drive paths. Inputs and targets are normalized pixel
+coordinates. Visibility masks are passed as model features and exclude
+missing targets from loss and evaluation. Real deliveries remain a separate
+evaluation set and must not be added to synthetic training splits.
+
+`predict_trajectory` accepts ten pixel-coordinate observations, their
+visibility mask, and the video's width and height. It returns five future
+positions in that video's pixel coordinates, including when a delivery uses
+a resolution different from the synthetic training videos.
 
 ## Project status
 
