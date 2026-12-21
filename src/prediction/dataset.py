@@ -7,6 +7,8 @@ from one delivery cannot leak across dataset partitions.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -184,6 +186,7 @@ def validate_dataset(
     min_frames: int = MIN_VALID_FRAMES,
     max_frames: int = DEFAULT_MAX_FRAMES,
     expected_deliveries: int | None = None,
+    allow_missing_bounce: bool = False,
 ) -> None:
     """Validate schema, frame timing, visibility, coordinates, and bounce flags.
 
@@ -224,7 +227,9 @@ def validate_dataset(
     bounce = numeric["bounce"]
     if visible.isna().any() or not visible.isin((0, 1)).all():
         raise ValueError("visible values must be binary")
-    if bounce.isna().any() or not bounce.isin((0, 1)).all():
+    if bounce.isna().any() and not allow_missing_bounce:
+        raise ValueError("bounce values must be binary")
+    if not bounce.dropna().isin((0, 1)).all():
         raise ValueError("bounce values must be binary")
 
     visible_rows = visible == 1
@@ -271,6 +276,74 @@ def validate_dataset(
     delivery_count = ids.nunique()
     if expected_deliveries is not None and delivery_count != expected_deliveries:
         raise ValueError(f"expected {expected_deliveries} deliveries, found {delivery_count}")
+
+
+def load_real_deliveries(
+    root_dir: str | Path,
+) -> tuple[pd.DataFrame, dict[int, dict[str, int]]]:
+    """Load and validate real delivery folders without mixing synthetic data.
+
+    The root may be a single delivery folder or a parent containing any number
+    of ``trajectory.csv`` / ``metadata.json`` pairs. Confidence may be blank;
+    missing or unannotated bounce labels are preserved as NaN.
+    """
+    root_dir = Path(root_dir)
+    if not root_dir.exists():
+        raise FileNotFoundError(f"real delivery folder does not exist: {root_dir}")
+    if root_dir.is_file():
+        if root_dir.name != "trajectory.csv":
+            raise ValueError("a direct file path must point to trajectory.csv")
+        trajectory_paths = [root_dir]
+    else:
+        trajectory_paths = sorted(root_dir.rglob("trajectory.csv"))
+    if not trajectory_paths:
+        raise FileNotFoundError(f"no trajectory.csv files found under {root_dir}")
+
+    deliveries: list[pd.DataFrame] = []
+    metadata_by_delivery: dict[int, dict[str, int]] = {}
+    for trajectory_path in trajectory_paths:
+        metadata_path = trajectory_path.with_name("metadata.json")
+        if not metadata_path.is_file():
+            raise FileNotFoundError(f"missing metadata file for {trajectory_path}")
+        with metadata_path.open(encoding="utf-8") as metadata_file:
+            raw_metadata = json.load(metadata_file)
+        try:
+            metadata = {
+                key: int(raw_metadata[key])
+                for key in ("fps", "width", "height", "total_frames")
+            }
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"invalid video metadata in {metadata_path}") from error
+
+        delivery = pd.read_csv(trajectory_path)
+        if "bounce" not in delivery.columns:
+            delivery["bounce"] = np.nan
+            delivery = delivery[CSV_COLUMNS]
+        validate_dataset(
+            delivery,
+            width=metadata["width"],
+            height=metadata["height"],
+            fps=metadata["fps"],
+            min_frames=1,
+            max_frames=max(DEFAULT_MAX_FRAMES, metadata["total_frames"]),
+            allow_missing_bounce=True,
+        )
+        if len(delivery) != metadata["total_frames"]:
+            raise ValueError(
+                f"{trajectory_path} has {len(delivery)} rows but metadata declares "
+                f"{metadata['total_frames']} frames"
+            )
+        delivery_ids = delivery["delivery_id"].unique()
+        if len(delivery_ids) != 1:
+            raise ValueError(f"{trajectory_path} must contain exactly one delivery_id")
+        delivery_id = int(delivery_ids[0])
+        if delivery_id in metadata_by_delivery:
+            raise ValueError(f"duplicate delivery_id {delivery_id} in {root_dir}")
+
+        deliveries.append(delivery)
+        metadata_by_delivery[delivery_id] = metadata
+
+    return pd.concat(deliveries, ignore_index=True), metadata_by_delivery
 
 
 def split_delivery_ids(
@@ -380,6 +453,7 @@ def pad_delivery_sequences(
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
     fps: int = DEFAULT_FPS,
+    allow_missing_bounce: bool = False,
 ) -> dict[str, np.ndarray]:
     """Pad full delivery tracks and return frame/visibility masks.
 
@@ -396,6 +470,7 @@ def pad_delivery_sequences(
         fps=fps,
         min_frames=1,
         max_frames=max_length,
+        allow_missing_bounce=allow_missing_bounce,
     )
 
     delivery_ids = np.sort(data["delivery_id"].unique()).astype(np.int64)
@@ -455,6 +530,72 @@ def create_dataset_splits(
     return splits
 
 
+def create_real_evaluation_sequences(
+    data: pd.DataFrame,
+    metadata_by_delivery: Mapping[int, Mapping[str, int]],
+    *,
+    input_length: int = INPUT_LENGTH,
+    prediction_length: int = PREDICTION_LENGTH,
+    max_length: int = DEFAULT_MAX_FRAMES,
+) -> dict[str, np.ndarray]:
+    """Prepare real-only sequences using each delivery's original dimensions.
+
+    Unlike ``create_dataset_splits``, this function keeps all provided real
+    deliveries in one evaluation set and never assigns them to synthetic
+    training or validation partitions.
+    """
+    if data.empty:
+        raise ValueError("real evaluation data must not be empty")
+    if max_length < 1:
+        raise ValueError("max_length must be positive")
+
+    delivery_ids = np.sort(data["delivery_id"].unique()).astype(np.int64)
+    if set(delivery_ids) != set(metadata_by_delivery):
+        raise ValueError("metadata must be provided for every real delivery and no others")
+    max_length = max(max_length, int(data.groupby("delivery_id").size().max()))
+
+    window_batches: list[dict[str, np.ndarray]] = []
+    padded_batches: list[dict[str, np.ndarray]] = []
+    for delivery_id in delivery_ids:
+        delivery = data[data["delivery_id"] == delivery_id]
+        metadata = metadata_by_delivery[int(delivery_id)]
+        window_batches.append(
+            create_sliding_windows(
+                delivery,
+                input_length,
+                prediction_length,
+                width=metadata["width"],
+                height=metadata["height"],
+            )
+        )
+        padded_batches.append(
+            pad_delivery_sequences(
+                delivery,
+                max_length,
+                width=metadata["width"],
+                height=metadata["height"],
+                fps=metadata["fps"],
+                allow_missing_bounce=True,
+            )
+        )
+
+    window_keys = ("X", "y", "X_mask", "y_mask", "delivery_ids", "start_frames")
+    padded_keys = ("delivery_ids", "coordinates", "frame_mask", "visibility_mask")
+    sequences = {
+        key: np.concatenate([batch[key] for batch in window_batches], axis=0)
+        for key in window_keys
+    }
+    padded = {
+        key: np.concatenate([batch[key] for batch in padded_batches], axis=0)
+        for key in padded_keys
+    }
+    sequences["padded_delivery_ids"] = padded["delivery_ids"]
+    sequences["padded_coordinates"] = padded["coordinates"]
+    sequences["padded_frame_mask"] = padded["frame_mask"]
+    sequences["padded_visibility_mask"] = padded["visibility_mask"]
+    return sequences
+
+
 def export_dataset(
     data: pd.DataFrame,
     csv_path: str | Path = DEFAULT_CSV_PATH,
@@ -501,6 +642,7 @@ def plot_trajectories(
     seed: int = DEFAULT_SEED,
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
+    show_visibility: bool = False,
 ) -> Path:
     """Plot up to 10 randomly selected trajectories and their bounce points."""
     if sample_size < 1:
@@ -513,22 +655,103 @@ def plot_trajectories(
     rng = np.random.default_rng(seed)
     chosen_ids = rng.choice(ids, size=min(sample_size, len(ids)), replace=False)
 
-    figure, axis = plt.subplots(figsize=(12, 7))
+    if show_visibility:
+        figure, (axis, visibility_axis) = plt.subplots(
+            2,
+            1,
+            figsize=(12, 9),
+            gridspec_kw={"height_ratios": [3, 1]},
+        )
+    else:
+        figure, axis = plt.subplots(figsize=(12, 7))
+        visibility_axis = None
+
     for delivery_id in chosen_ids:
         delivery = data[data["delivery_id"] == delivery_id].sort_values("frame")
-        axis.plot(delivery["x"], delivery["y"], linewidth=1.5, label=f"Delivery {delivery_id}")
-        bounce_points = delivery[delivery["bounce"] == 1]
+        observed = (
+            delivery["visible"].eq(1)
+            & delivery["x"].notna()
+            & delivery["y"].notna()
+        )
+        trajectory_x = delivery["x"].where(observed)
+        trajectory_y = delivery["y"].where(observed)
+        axis.plot(
+            trajectory_x,
+            trajectory_y,
+            linewidth=1.5,
+            label=f"Delivery {delivery_id}",
+        )
+        axis.scatter(
+            delivery.loc[observed, "x"],
+            delivery.loc[observed, "y"],
+            s=16,
+        )
+        bounce_points = delivery[(delivery["bounce"] == 1) & observed]
         if not bounce_points.empty:
             axis.scatter(bounce_points["x"], bounce_points["y"], marker="x", s=55, color="black")
-    axis.set(title=f"{len(chosen_ids)} Synthetic Cricket-Ball Trajectories", xlabel="X (pixels)", ylabel="Y (pixels)")
+        if visibility_axis is not None:
+            frames = delivery["frame"].to_numpy(dtype=int)
+            visibility = observed.to_numpy(dtype=int)
+            visibility_axis.step(frames, visibility, where="mid", label=f"Delivery {delivery_id}")
+            missing_frames = frames[visibility == 0]
+            if len(missing_frames):
+                visibility_axis.scatter(
+                    missing_frames,
+                    np.zeros(len(missing_frames)),
+                    marker="x",
+                    color="red",
+                    label="Missing detections" if delivery_id == chosen_ids[0] else None,
+                )
+                visibility_axis.set_title(
+                    "Missing frames: " + ", ".join(map(str, missing_frames))
+                )
+    title = (
+        "Observed Trajectory and Detection Gaps"
+        if show_visibility
+        else f"{len(chosen_ids)} Synthetic Cricket-Ball Trajectories"
+    )
+    axis.set(title=title, xlabel="X (pixels)", ylabel="Y (pixels)")
     axis.set_xlim(0, width - 1)
     axis.set_ylim(height - 1, 0)
     axis.grid(alpha=0.25)
     axis.legend(fontsize="small", ncol=2)
+    if visibility_axis is not None:
+        visibility_axis.set(
+            xlabel="Frame",
+            ylabel="Detection",
+            yticks=[0, 1],
+            yticklabels=["Missing", "Visible"],
+            ylim=(-0.25, 1.25),
+        )
+        visibility_axis.grid(alpha=0.25)
+        visibility_axis.legend(fontsize="small")
     figure.tight_layout()
     figure.savefig(output_path, dpi=160)
     plt.close(figure)
     return output_path
+
+
+def visualize_real_deliveries(
+    data: pd.DataFrame,
+    metadata_by_delivery: Mapping[int, Mapping[str, int]],
+    output_dir: str | Path,
+) -> dict[int, Path]:
+    """Save observed-path and missing-frame plots for every real delivery."""
+    output_dir = Path(output_dir)
+    plots: dict[int, Path] = {}
+    for delivery_id, delivery in data.groupby("delivery_id", sort=True):
+        metadata = metadata_by_delivery[int(delivery_id)]
+        output_path = output_dir / f"delivery_{int(delivery_id):02d}_trajectory.png"
+        plots[int(delivery_id)] = plot_trajectories(
+            delivery,
+            output_path,
+            sample_size=1,
+            seed=int(delivery_id),
+            width=metadata["width"],
+            height=metadata["height"],
+            show_visibility=True,
+        )
+    return plots
 
 
 def plot_bounce_points(

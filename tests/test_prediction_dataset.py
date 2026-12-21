@@ -1,5 +1,6 @@
 """Tests for synthetic trajectory generation and leak-free dataset preparation."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,13 +11,16 @@ import pandas as pd
 from src.prediction.dataset import (
     CSV_COLUMNS,
     create_dataset_splits,
+    create_real_evaluation_sequences,
     create_sliding_windows,
     export_dataset,
     generate_and_export_dataset,
     generate_dataset,
+    load_real_deliveries,
     pad_delivery_sequences,
     split_delivery_ids,
     validate_dataset,
+    visualize_real_deliveries,
 )
 from src.prediction.evaluate import masked_mean_squared_error
 
@@ -272,6 +276,129 @@ class SyntheticTrajectoryDatasetTests(unittest.TestCase):
             self.assertTrue(generated["bounce_plot"].is_file())
             self.assertTrue(generated["csv"].is_file())
             self.assertTrue(generated["numpy"].is_file())
+
+
+class RealDeliveryIntegrationTests(unittest.TestCase):
+    def _write_delivery(
+        self,
+        root: Path,
+        delivery_id: int,
+        *,
+        width: int,
+        height: int,
+        fps: int,
+        missing_frames: set[int],
+        include_bounce: bool = True,
+    ) -> Path:
+        delivery_dir = root / f"delivery_{delivery_id:02d}"
+        delivery_dir.mkdir(parents=True)
+        rows = []
+        for frame in range(18):
+            visible = int(frame not in missing_frames)
+            rows.append(
+                {
+                    "delivery_id": delivery_id,
+                    "frame": frame,
+                    "time_sec": frame / fps,
+                    "x": width * 0.15 + frame * 3 if visible else np.nan,
+                    "y": height * 0.20 + frame * 2 if visible else np.nan,
+                    "visible": visible,
+                    "bounce": 0,
+                    "confidence": np.nan,
+                }
+            )
+        frame = pd.DataFrame(rows, columns=CSV_COLUMNS)
+        if not include_bounce:
+            frame = frame.drop(columns="bounce")
+        frame.to_csv(delivery_dir / "trajectory.csv", index=False)
+        with (delivery_dir / "metadata.json").open("w", encoding="utf-8") as file:
+            json.dump(
+                {
+                    "fps": fps,
+                    "width": width,
+                    "height": height,
+                    "total_frames": 18,
+                },
+                file,
+            )
+        return delivery_dir
+
+    def test_real_folders_load_as_separate_masked_evaluation_data(self):
+        missing_frames = {4, 8, 9, 13, 14, 17}
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory) / "outputs"
+            self._write_delivery(
+                root,
+                2,
+                width=640,
+                height=360,
+                fps=30,
+                missing_frames=missing_frames,
+                include_bounce=False,
+            )
+            self._write_delivery(
+                root,
+                3,
+                width=320,
+                height=180,
+                fps=60,
+                missing_frames=set(),
+                include_bounce=False,
+            )
+
+            data, metadata = load_real_deliveries(root)
+            self.assertEqual(set(metadata), {2, 3})
+            self.assertEqual(
+                metadata[2],
+                {"fps": 30, "width": 640, "height": 360, "total_frames": 18},
+            )
+            self.assertEqual(metadata[3]["fps"], 60)
+            delivery_02 = data[data["delivery_id"] == 2].sort_values("frame")
+            self.assertEqual(int(delivery_02["visible"].sum()), 12)
+            self.assertEqual(
+                set(delivery_02.loc[delivery_02["visible"] == 0, "frame"]),
+                missing_frames,
+            )
+            self.assertTrue(data["confidence"].isna().all())
+            self.assertTrue(data["bounce"].isna().all())
+
+            sequences = create_real_evaluation_sequences(data, metadata)
+            delivery_02_windows = np.flatnonzero(sequences["delivery_ids"] == 2)
+            delivery_03_windows = np.flatnonzero(sequences["delivery_ids"] == 3)
+            self.assertEqual(len(delivery_02_windows), 4)
+            self.assertEqual(len(delivery_03_windows), 4)
+            first_window = delivery_02_windows[0]
+            np.testing.assert_allclose(
+                sequences["X"][first_window, 0],
+                [96 / 639, 72 / 359],
+                atol=1e-6,
+            )
+            second_resolution_window = delivery_03_windows[0]
+            np.testing.assert_allclose(
+                sequences["X"][second_resolution_window, 0],
+                [48 / 319, 36 / 179],
+                atol=1e-6,
+            )
+            self.assertFalse(sequences["X_mask"][first_window, 4])
+            self.assertFalse(sequences["X_mask"][first_window, 8])
+            for index in delivery_02_windows:
+                start = int(sequences["start_frames"][index])
+                expected_mask = [
+                    frame not in missing_frames
+                    for frame in range(start + 10, start + 15)
+                ]
+                np.testing.assert_array_equal(sequences["y_mask"][index], expected_mask)
+            self.assertNotIn("X_train", sequences)
+            self.assertEqual(set(sequences["padded_delivery_ids"]), {2, 3})
+
+            plots = visualize_real_deliveries(
+                data,
+                metadata,
+                Path(temporary_directory) / "graphs",
+            )
+            self.assertEqual(set(plots), {2, 3})
+            self.assertTrue(plots[2].is_file())
+            self.assertTrue(plots[3].is_file())
 
 
 if __name__ == "__main__":
