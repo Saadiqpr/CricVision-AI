@@ -23,6 +23,24 @@ delivery_id,frame,time_sec,x,y,visible,bounce,confidence
 `data/sample_trajectory.csv` is a clearly identified synthetic example with 30
 frames. It is not measured or annotated match footage.
 
+## Synthetic training dataset
+
+`src/prediction/dataset.py` generates 2,000 reproducible deliveries by default
+using seed 42, projectile motion, gravity, randomized release conditions and
+pitch heights, bounce energy loss, and slight horizontal swing. Generated
+deliveries contain 30–60 frames at 60 FPS in 1280x720 coordinates.
+
+The generator writes the contract CSV to `data/synthetic/`, compressed NumPy
+windows to `data/trajectories/`, and sample trajectory/bounce plots to
+`outputs/graphs/`. Pass `csv_path`, `numpy_path`, and `graphs_dir` to
+`generate_and_export_dataset` to select other locations, including mounted
+Google Drive paths.
+
+Windows use 10 input frames and 5 prediction frames. X and Y coordinates are
+normalized to `[0, 1]` using the video width and height. Delivery IDs are split
+into 70% training, 15% validation, and 15% testing partitions before windows
+are created, preventing frames from one delivery from crossing partitions.
+
 Video metadata is stored as JSON with `fps`, `width`, `height`, and
 `total_frames`. The synthetic example is at `data/synthetic/metadata.json`.
 

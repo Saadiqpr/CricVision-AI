@@ -21,6 +21,17 @@ data/raw/*
 !data/raw/.gitkeep
 data/processed/*
 !data/processed/.gitkeep
+data/synthetic/generated_trajectories.csv
+data/trajectories/*
+!data/trajectories/.gitkeep
+outputs/*
+!outputs/.gitkeep
+!outputs/graphs/
+outputs/graphs/*
+!outputs/graphs/.gitkeep
+!outputs/trained_models/
+outputs/trained_models/*
+!outputs/trained_models/.gitkeep
 *.mp4
 *.avi
 *.mov
