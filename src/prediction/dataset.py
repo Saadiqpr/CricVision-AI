@@ -29,8 +29,9 @@ DEFAULT_DELIVERIES = 2_000
 DEFAULT_WIDTH = 1_280
 DEFAULT_HEIGHT = 720
 DEFAULT_FPS = 60
-DEFAULT_MIN_FRAMES = 30
+DEFAULT_MIN_FRAMES = 18
 DEFAULT_MAX_FRAMES = 60
+MIN_VALID_FRAMES = 1
 INPUT_LENGTH = 10
 PREDICTION_LENGTH = 5
 
@@ -46,8 +47,8 @@ def _validate_video_parameters(width: int, height: int, fps: int) -> None:
 
 
 def _validate_frame_range(min_frames: int, max_frames: int) -> None:
-    if min_frames < INPUT_LENGTH + PREDICTION_LENGTH:
-        raise ValueError("min_frames must allow at least one complete input/target window")
+    if min_frames < 1:
+        raise ValueError("min_frames must be positive")
     if max_frames < min_frames:
         raise ValueError("max_frames must be greater than or equal to min_frames")
 
@@ -90,8 +91,6 @@ def generate_trajectory(
     y = float(release_y)
     vx = float(horizontal_velocity)
     vy = float(vertical_velocity)
-    bounce_count = 0
-    bounce_frames: list[int] = []
     rows: list[dict[str, Any]] = []
 
     for frame in range(max_frames):
@@ -113,8 +112,6 @@ def generate_trajectory(
             if y >= ground_y and vy > 0 and previous_y < ground_y:
                 y = ground_y
                 bounce = 1
-                bounce_frames.append(frame)
-                bounce_count += 1
                 energy_retention = np.sqrt(rng.uniform(0.35, 0.65))
                 vx *= energy_retention
                 vy = -vy * energy_retention
@@ -134,12 +131,7 @@ def generate_trajectory(
             }
         )
 
-        if bounce_count == 2:
-            break
-
     sampled_frames = int(rng.integers(min_frames, max_frames + 1))
-    if bounce_frames:
-        sampled_frames = max(sampled_frames, min(max_frames, bounce_frames[0] + 6))
     return pd.DataFrame(rows[:sampled_frames], columns=CSV_COLUMNS)
 
 
@@ -189,7 +181,7 @@ def validate_dataset(
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
     fps: int = DEFAULT_FPS,
-    min_frames: int = DEFAULT_MIN_FRAMES,
+    min_frames: int = MIN_VALID_FRAMES,
     max_frames: int = DEFAULT_MAX_FRAMES,
     expected_deliveries: int | None = None,
 ) -> None:
@@ -320,14 +312,22 @@ def create_sliding_windows(
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
 ) -> dict[str, np.ndarray]:
-    """Create normalized, delivery-local windows from already split data."""
+    """Create normalized windows with visibility masks and right-padding.
+
+    Deliveries shorter than one input/target window produce one padded sample.
+    Missing detections and padded frames are represented by zero coordinates
+    with a false mask; they are never mistaken for observed points.
+    """
     if input_length < 1 or prediction_length < 1:
         raise ValueError("input_length and prediction_length must be positive")
     _validate_video_parameters(width, height, DEFAULT_FPS)
     sequence_length = input_length + prediction_length
     inputs: list[np.ndarray] = []
     targets: list[np.ndarray] = []
+    input_masks: list[np.ndarray] = []
+    target_masks: list[np.ndarray] = []
     sequence_delivery_ids: list[int] = []
+    window_start_frames: list[int] = []
 
     for delivery_id, delivery in data.groupby("delivery_id", sort=True):
         delivery = delivery.sort_values("frame")
@@ -340,20 +340,88 @@ def create_sliding_windows(
             )
         )
         valid = visible & np.isfinite(coordinates).all(axis=1)
-        normalized = coordinates / np.asarray([width - 1, height - 1], dtype=np.float64)
+        normalized = np.zeros_like(coordinates, dtype=np.float64)
+        normalized[valid] = coordinates[valid] / np.asarray(
+            [width - 1, height - 1], dtype=np.float64
+        )
 
-        for start in range(len(delivery) - sequence_length + 1):
-            end = start + sequence_length
-            if not valid[start:end].all() or not np.all(np.diff(frames[start:end]) == 1):
+        starts = range(len(delivery) - sequence_length + 1) if len(delivery) >= sequence_length else (0,)
+        for start in starts:
+            real_frames = min(sequence_length, len(delivery) - start)
+            end = start + real_frames
+            if not np.all(np.diff(frames[start:end]) == 1):
                 continue
-            inputs.append(normalized[start : start + input_length])
-            targets.append(normalized[start + input_length : end])
+            padded_coordinates = np.zeros((sequence_length, 2), dtype=np.float64)
+            padded_mask = np.zeros(sequence_length, dtype=bool)
+            padded_coordinates[:real_frames] = normalized[start:end]
+            padded_mask[:real_frames] = valid[start:end]
+
+            inputs.append(padded_coordinates[:input_length])
+            targets.append(padded_coordinates[input_length:])
+            input_masks.append(padded_mask[:input_length])
+            target_masks.append(padded_mask[input_length:])
             sequence_delivery_ids.append(int(delivery_id))
+            window_start_frames.append(int(frames[start]))
 
     return {
         "X": np.asarray(inputs, dtype=np.float32).reshape(-1, input_length, 2),
         "y": np.asarray(targets, dtype=np.float32).reshape(-1, prediction_length, 2),
+        "X_mask": np.asarray(input_masks, dtype=bool).reshape(-1, input_length),
+        "y_mask": np.asarray(target_masks, dtype=bool).reshape(-1, prediction_length),
         "delivery_ids": np.asarray(sequence_delivery_ids, dtype=np.int64),
+        "start_frames": np.asarray(window_start_frames, dtype=np.int64),
+    }
+
+
+def pad_delivery_sequences(
+    data: pd.DataFrame,
+    max_length: int = DEFAULT_MAX_FRAMES,
+    *,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+) -> dict[str, np.ndarray]:
+    """Pad full delivery tracks and return frame/visibility masks.
+
+    ``frame_mask`` distinguishes real frames from right-padding.
+    ``visibility_mask`` is true only when the frame has detected coordinates.
+    Call this after splitting by delivery ID when preparing model partitions.
+    """
+    if max_length < 1:
+        raise ValueError("max_length must be positive")
+    validate_dataset(
+        data,
+        width=width,
+        height=height,
+        fps=fps,
+        min_frames=1,
+        max_frames=max_length,
+    )
+
+    delivery_ids = np.sort(data["delivery_id"].unique()).astype(np.int64)
+    coordinates = np.zeros((len(delivery_ids), max_length, 2), dtype=np.float32)
+    frame_mask = np.zeros((len(delivery_ids), max_length), dtype=bool)
+    visibility_mask = np.zeros((len(delivery_ids), max_length), dtype=bool)
+    scale = np.asarray([width - 1, height - 1], dtype=np.float64)
+
+    for row_index, delivery_id in enumerate(delivery_ids):
+        delivery = data[data["delivery_id"] == delivery_id].sort_values("frame")
+        frame_count = len(delivery)
+        frame_mask[row_index, :frame_count] = True
+        x = pd.to_numeric(delivery["x"], errors="coerce").to_numpy(dtype=float)
+        y = pd.to_numeric(delivery["y"], errors="coerce").to_numpy(dtype=float)
+        visible = pd.to_numeric(delivery["visible"], errors="coerce").to_numpy(dtype=bool)
+        valid = visible & np.isfinite(x) & np.isfinite(y)
+        visibility_mask[row_index, :frame_count] = valid
+        coordinates[row_index, :frame_count][valid] = (
+            np.column_stack((x[valid], y[valid])) / scale
+        ).astype(np.float32)
+
+    return {
+        "delivery_ids": delivery_ids,
+        "coordinates": coordinates,
+        "frame_mask": frame_mask,
+        "visibility_mask": visibility_mask,
     }
 
 
@@ -373,6 +441,16 @@ def create_dataset_splits(
         subset = data[data["delivery_id"].isin(delivery_ids)]
         sequences = create_sliding_windows(subset, width=width, height=height)
         sequences["split_delivery_ids"] = np.asarray(delivery_ids, dtype=np.int64)
+        padded = pad_delivery_sequences(
+            subset,
+            width=width,
+            height=height,
+            fps=fps,
+        )
+        sequences["padded_delivery_ids"] = padded["delivery_ids"]
+        sequences["padded_coordinates"] = padded["coordinates"]
+        sequences["padded_frame_mask"] = padded["frame_mask"]
+        sequences["padded_visibility_mask"] = padded["visibility_mask"]
         splits[split_name] = sequences
     return splits
 
@@ -399,9 +477,18 @@ def export_dataset(
     arrays: dict[str, np.ndarray] = {}
     for split_name, sequences in splits.items():
         arrays[f"X_{split_name}"] = sequences["X"]
+        arrays[f"X_mask_{split_name}"] = sequences["X_mask"]
         arrays[f"y_{split_name}"] = sequences["y"]
+        arrays[f"y_mask_{split_name}"] = sequences["y_mask"]
         arrays[f"delivery_ids_{split_name}"] = sequences["delivery_ids"]
+        arrays[f"start_frames_{split_name}"] = sequences["start_frames"]
         arrays[f"split_delivery_ids_{split_name}"] = sequences["split_delivery_ids"]
+        arrays[f"padded_delivery_ids_{split_name}"] = sequences["padded_delivery_ids"]
+        arrays[f"padded_coordinates_{split_name}"] = sequences["padded_coordinates"]
+        arrays[f"padded_frame_mask_{split_name}"] = sequences["padded_frame_mask"]
+        arrays[f"padded_visibility_mask_{split_name}"] = sequences[
+            "padded_visibility_mask"
+        ]
     np.savez_compressed(numpy_path, **arrays)
     return {"csv": csv_path, "numpy": numpy_path}
 

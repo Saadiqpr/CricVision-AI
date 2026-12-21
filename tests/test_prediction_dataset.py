@@ -14,9 +14,11 @@ from src.prediction.dataset import (
     export_dataset,
     generate_and_export_dataset,
     generate_dataset,
+    pad_delivery_sequences,
     split_delivery_ids,
     validate_dataset,
 )
+from src.prediction.evaluate import masked_mean_squared_error
 
 
 class SyntheticTrajectoryDatasetTests(unittest.TestCase):
@@ -28,12 +30,28 @@ class SyntheticTrajectoryDatasetTests(unittest.TestCase):
         self.assertEqual(list(first.columns), CSV_COLUMNS)
         self.assertEqual(first["delivery_id"].nunique(), 16)
         frame_counts = first.groupby("delivery_id")["frame"].count()
-        self.assertTrue(frame_counts.between(30, 60).all())
-        self.assertTrue(first.groupby("delivery_id")["bounce"].sum().ge(1).all())
+        self.assertTrue(frame_counts.between(18, 60).all())
+        self.assertGreater(first["bounce"].sum(), 0)
+        self.assertGreater(frame_counts.nunique(), 1)
         self.assertTrue(first["x"].between(0, 1279).all())
         self.assertTrue(first["y"].between(0, 719).all())
         self.assertTrue(first["confidence"].between(0, 1).all())
         validate_dataset(first, expected_deliveries=16)
+
+    def test_eighteen_frames_and_both_supported_frame_rates(self):
+        for fps in (30, 60):
+            with self.subTest(fps=fps):
+                data = generate_dataset(
+                    num_deliveries=3,
+                    seed=31,
+                    fps=fps,
+                    min_frames=18,
+                    max_frames=18,
+                )
+                validate_dataset(data, fps=fps, expected_deliveries=3)
+                self.assertTrue(data.groupby("delivery_id").size().eq(18).all())
+                frame_six_time = data.loc[data["frame"] == 6, "time_sec"].iloc[0]
+                self.assertAlmostEqual(frame_six_time, 6 / fps)
 
     def test_delivery_splits_precede_windowing_without_leakage(self):
         data = generate_dataset(num_deliveries=40, seed=29)
@@ -51,14 +69,55 @@ class SyntheticTrajectoryDatasetTests(unittest.TestCase):
             self.assertGreater(len(split["X"]), 0)
             self.assertEqual(split["X"].shape[1:], (10, 2))
             self.assertEqual(split["y"].shape[1:], (5, 2))
+            self.assertEqual(split["X_mask"].shape, split["X"].shape[:2])
+            self.assertEqual(split["y_mask"].shape, split["y"].shape[:2])
+            self.assertEqual(split["start_frames"].shape, split["delivery_ids"].shape)
             self.assertTrue(np.all((split["X"] >= 0) & (split["X"] <= 1)))
             self.assertTrue(np.all((split["y"] >= 0) & (split["y"] <= 1)))
+            self.assertTrue(split["X_mask"].all())
+            self.assertTrue(split["y_mask"].all())
             self.assertTrue(set(split["delivery_ids"]).issubset(set(split["split_delivery_ids"])))
+            self.assertTrue(
+                set(split["padded_delivery_ids"]).issubset(set(split["split_delivery_ids"]))
+            )
+            self.assertEqual(split["padded_coordinates"].shape[1:], (60, 2))
+            for index, delivery_id in enumerate(split["padded_delivery_ids"]):
+                frame_count = int((data["delivery_id"] == delivery_id).sum())
+                self.assertTrue(split["padded_frame_mask"][index, :frame_count].all())
+                self.assertFalse(split["padded_frame_mask"][index, frame_count:].any())
+                self.assertTrue(split["padded_visibility_mask"][index, :frame_count].all())
+                self.assertFalse(split["padded_visibility_mask"][index, frame_count:].any())
 
         sequence_ids = {name: set(split["delivery_ids"]) for name, split in splits.items()}
         self.assertTrue(sequence_ids["train"].isdisjoint(sequence_ids["validation"]))
         self.assertTrue(sequence_ids["train"].isdisjoint(sequence_ids["test"]))
         self.assertTrue(sequence_ids["validation"].isdisjoint(sequence_ids["test"]))
+        padded_ids = {
+            name: set(split["padded_delivery_ids"])
+            for name, split in splits.items()
+        }
+        self.assertTrue(padded_ids["train"].isdisjoint(padded_ids["validation"]))
+        self.assertTrue(padded_ids["train"].isdisjoint(padded_ids["test"]))
+        self.assertTrue(padded_ids["validation"].isdisjoint(padded_ids["test"]))
+
+        for split in splits.values():
+            delivery_id = split["delivery_ids"][0]
+            start_frame = split["start_frames"][0]
+            delivery = data[data["delivery_id"] == delivery_id].sort_values("frame")
+            coordinates = delivery[["x", "y"]].to_numpy(dtype=np.float32) / np.array(
+                [1279, 719], dtype=np.float32
+            )
+            input_start = int(start_frame)
+            target_start = input_start + 10
+            np.testing.assert_allclose(
+                split["X"][0], coordinates[input_start:target_start], atol=1e-6
+            )
+            np.testing.assert_allclose(
+                split["y"][0],
+                coordinates[target_start : target_start + 5],
+                atol=1e-6,
+            )
+            self.assertLess(input_start + 9, target_start)
 
     def test_validation_rejects_bad_coordinates_and_flags(self):
         data = generate_dataset(num_deliveries=3, seed=5)
@@ -73,8 +132,13 @@ class SyntheticTrajectoryDatasetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bounce values must be binary"):
             validate_dataset(invalid_flag)
 
-    def test_missing_detections_are_allowed_but_excluded_from_windows(self):
-        data = generate_dataset(num_deliveries=3, seed=8)
+    def test_missing_detections_use_masks_and_missing_targets_skip_metrics(self):
+        data = generate_dataset(
+            num_deliveries=3,
+            seed=8,
+            min_frames=18,
+            max_frames=18,
+        )
         missing_frame = 12
         missing_mask = (data["delivery_id"] == 1) & (data["frame"] == missing_frame)
         data.loc[missing_mask, ["x", "y"]] = np.nan
@@ -89,12 +153,29 @@ class SyntheticTrajectoryDatasetTests(unittest.TestCase):
 
         delivery = data[data["delivery_id"] == 1]
         sequences = create_sliding_windows(delivery)
-        frame_count = len(delivery)
-        total_windows = frame_count - 10 - 5 + 1
-        excluded_windows = min(missing_frame, frame_count - 15) - max(
-            0, missing_frame - 14
-        ) + 1
-        self.assertEqual(len(sequences["X"]), total_windows - excluded_windows)
+        self.assertEqual(sequences["X"].shape, (4, 10, 2))
+        self.assertEqual(sequences["y"].shape, (4, 5, 2))
+        self.assertFalse(sequences["X_mask"][3, 9])
+        for start_frame, target_mask in zip(sequences["start_frames"], sequences["y_mask"]):
+            target_frames = range(int(start_frame) + 10, int(start_frame) + 15)
+            for index, frame in enumerate(target_frames):
+                self.assertEqual(target_mask[index], frame != missing_frame)
+        padded = pad_delivery_sequences(delivery)
+        self.assertEqual(padded["coordinates"].shape, (1, 60, 2))
+        self.assertTrue(padded["frame_mask"][0, :18].all())
+        self.assertFalse(padded["frame_mask"][0, 18:].any())
+        self.assertFalse(padded["visibility_mask"][0, missing_frame])
+        self.assertTrue(padded["frame_mask"][0, missing_frame])
+        np.testing.assert_array_equal(padded["coordinates"][0, missing_frame], 0)
+
+        predictions = np.ones_like(sequences["y"])
+        targets = np.zeros_like(sequences["y"])
+        predictions[~sequences["y_mask"]] = 100
+        expected_mse = np.mean(np.square(predictions[sequences["y_mask"]]))
+        self.assertAlmostEqual(
+            masked_mean_squared_error(targets, predictions, sequences["y_mask"]),
+            expected_mse,
+        )
 
         splits = create_dataset_splits(data, seed=8)
         delivery_one_sequences = np.concatenate(
@@ -104,13 +185,54 @@ class SyntheticTrajectoryDatasetTests(unittest.TestCase):
                 if 1 in split["split_delivery_ids"]
             ]
         )
-        self.assertEqual(len(delivery_one_sequences), len(sequences["X"]))
+        self.assertEqual(len(delivery_one_sequences), 4)
 
         invalid_missing = data.copy()
         invalid_missing["x"] = invalid_missing["x"].astype(object)
         invalid_missing.loc[missing_mask, "x"] = "not-a-coordinate"
         with self.assertRaisesRegex(ValueError, "x values must be numeric or blank"):
             validate_dataset(invalid_missing)
+
+    def test_short_deliveries_are_padded_and_masked(self):
+        data = generate_dataset(
+            num_deliveries=3,
+            seed=12,
+            min_frames=18,
+            max_frames=18,
+        )
+        short_delivery = data[data["delivery_id"] == 1].head(8)
+        sequences = create_sliding_windows(short_delivery)
+
+        self.assertEqual(sequences["X"].shape, (1, 10, 2))
+        self.assertEqual(sequences["y"].shape, (1, 5, 2))
+        self.assertTrue(sequences["X_mask"][0, :8].all())
+        self.assertFalse(sequences["X_mask"][0, 8:].any())
+        self.assertFalse(sequences["y_mask"].any())
+        np.testing.assert_array_equal(sequences["X"][0, 8:], 0)
+        np.testing.assert_array_equal(sequences["y"], 0)
+
+        mixed_length_data = pd.concat(
+            (short_delivery, data[data["delivery_id"] != 1]),
+            ignore_index=True,
+        )
+        padded_split = next(
+            split
+            for split in create_dataset_splits(mixed_length_data).values()
+            if 1 in split["split_delivery_ids"]
+        )
+        padded_index = np.flatnonzero(padded_split["delivery_ids"] == 1)[0]
+        self.assertFalse(padded_split["X_mask"][padded_index, 8:].any())
+        self.assertFalse(padded_split["y_mask"][padded_index].any())
+        trajectory_index = np.flatnonzero(padded_split["padded_delivery_ids"] == 1)[0]
+        self.assertTrue(padded_split["padded_frame_mask"][trajectory_index, :8].all())
+        self.assertFalse(padded_split["padded_frame_mask"][trajectory_index, 8:].any())
+
+    def test_masked_metric_rejects_empty_visible_targets(self):
+        targets = np.zeros((1, 2, 2))
+        predictions = np.zeros_like(targets)
+        mask = np.zeros((1, 2), dtype=bool)
+        with self.assertRaisesRegex(ValueError, "no visible target frames"):
+            masked_mean_squared_error(targets, predictions, mask)
 
     def test_exports_numpy_splits_and_visualizations_to_configurable_paths(self):
         data = generate_dataset(num_deliveries=12, seed=11)
@@ -124,8 +246,14 @@ class SyntheticTrajectoryDatasetTests(unittest.TestCase):
             self.assertEqual(list(pd.read_csv(paths["csv"]).columns), CSV_COLUMNS)
             with np.load(paths["numpy"]) as arrays:
                 self.assertIn("X_train", arrays)
+                self.assertIn("X_mask_train", arrays)
                 self.assertIn("y_validation", arrays)
+                self.assertIn("y_mask_validation", arrays)
+                self.assertIn("start_frames_test", arrays)
                 self.assertIn("split_delivery_ids_test", arrays)
+                self.assertIn("padded_coordinates_train", arrays)
+                self.assertIn("padded_frame_mask_train", arrays)
+                self.assertIn("padded_visibility_mask_train", arrays)
                 train_ids = set(arrays["delivery_ids_train"])
                 validation_ids = set(arrays["delivery_ids_validation"])
                 test_ids = set(arrays["delivery_ids_test"])
