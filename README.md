@@ -1,0 +1,100 @@
+# CricVision AI — Intelligent Cricket Ball Tracking
+
+CricVision AI is a university computer-vision project to track a cricket ball
+through video and predict its short-term trajectory. The starter repository
+defines the shared data contract and team workflow; detection, tracking,
+prediction, and the dashboard are future implementation work.
+
+## Research question
+
+Can a computer-vision pipeline track a cricket ball in broadcast-style video
+well enough for a sequence model to predict its next five positions and
+identify bounce events?
+
+## Technologies
+
+Python, OpenCV, NumPy, pandas, SciPy, scikit-learn, PyTorch, torchvision,
+Ultralytics, Matplotlib, Plotly, Gradio, Jupyter, and ipykernel.
+
+## Team responsibilities
+
+- **Saad:** deep learning, trajectory prediction, and the eventual interface.
+- **Bilal:** computer vision, ball detection, and tracking.
+
+## Architecture
+
+- `src/computer_vision/`: preprocessing, detection, tracking, bounce, and edge
+  analysis.
+- `src/prediction/`: trajectory dataset, training, evaluation, and inference.
+- `src/models/`: candidate recurrent and attention-based sequence models.
+- `src/visualization/`: 2D trajectory, 3D simulation, and LBW visualizations.
+- `notebooks/`: separate CV, deep-learning, and integration workspaces.
+- `data/`: raw and processed data locations plus the shared trajectory example.
+- `weights/`, `results/`, `tests/`, and `docs/`: model outputs, results, tests,
+  and project documentation.
+
+Bilal's planned integration entry point is:
+
+```python
+process_video(video_path, output_dir, delivery_id=1)
+```
+
+It will return a dictionary with `trajectory_csv`, `metadata_json`,
+`annotated_video`, `bounce_results`, `edge_results`, and `audio_waveform`.
+Unavailable optional outputs may be `None`. See [DATA_FORMAT.md](DATA_FORMAT.md)
+for the CSV and metadata contract. The function is not implemented in this
+setup step.
+
+## Installation
+
+Create and activate the project environment in Windows PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+```
+
+Install the lightweight local development dependencies:
+
+```powershell
+python -m pip install numpy pandas opencv-python scipy matplotlib scikit-learn plotly gradio jupyter ipykernel
+```
+
+The complete dependency list is in `requirements.txt`. PyTorch, torchvision,
+and Ultralytics are included there but intentionally not installed locally by
+the setup: install them in Google Colab, or choose an appropriate local build
+when GPU support is available.
+
+## Git workflow
+
+Use `main` for the shared baseline, `saad-dl` for Saad's work, and `bilal-cv`
+for Bilal's work. Start from the branch assigned to you and keep changes scoped
+to your contribution:
+
+```powershell
+git switch saad-dl
+# Bilal: git switch bilal-cv
+git pull
+git add <your-files>
+git commit -m "Describe your change"
+git push
+```
+
+Integrate work into `main` through a reviewed pull request. Do not commit raw
+videos, credentials, generated results, or trained model weights.
+
+## Google Colab workflow
+
+1. Open the relevant notebook in Colab or upload it from this repository.
+2. Select a GPU runtime if training requires one.
+3. Clone the repository or upload the notebook and data needed for your task.
+4. Install the project dependencies in the notebook runtime; install the
+   PyTorch build suitable for the selected Colab runtime and then install
+   `ultralytics` if required.
+5. Save notebooks, metrics, and small reproducible examples back to your
+   feature branch. Keep large datasets and model weights out of Git.
+
+## Project status
+
+See [PROGRESS.md](PROGRESS.md) for the initial eight-hour plan.

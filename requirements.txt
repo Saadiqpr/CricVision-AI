@@ -1,0 +1,15 @@
+# Complete environment; install PyTorch/torchvision builds appropriate to the
+# target runtime before installing this list for GPU work.
+numpy
+pandas
+opencv-python
+scipy
+matplotlib
+scikit-learn
+torch
+torchvision
+ultralytics
+plotly
+gradio
+jupyter
+ipykernel
