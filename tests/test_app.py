@@ -18,6 +18,7 @@ from app import (
     REVIEWED_MODE,
     _best_model,
     _eligible_upload_origin,
+    _load_model_once,
     _hotspot_view,
     _preferred_delivery_frame,
     _process_experimental_upload,
@@ -29,12 +30,30 @@ from app import (
     _ultraedge_view,
     build_dashboard,
     launch_dashboard,
+    resolve_project_root,
     standardize_metrics,
 )
 from src.visualization.media import MediaCache
 
 
 class DashboardTests(unittest.TestCase):
+    def test_project_root_defaults_to_app_directory(self):
+        self.assertEqual(
+            resolve_project_root(),
+            Path(__file__).resolve().parents[1],
+        )
+
+    def test_dashboard_checkpoints_load_once_on_cpu(self):
+        _load_model_once.cache_clear()
+        try:
+            with patch("app.load_trained_model") as load_model:
+                _load_model_once("checkpoint.pt")
+                _load_model_once("checkpoint.pt")
+
+            load_model.assert_called_once_with("checkpoint.pt", device="cpu")
+        finally:
+            _load_model_once.cache_clear()
+
     def test_dashboard_initializes_without_project_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             dashboard = build_dashboard(temporary_directory)
@@ -168,6 +187,8 @@ class DashboardTests(unittest.TestCase):
             self.assertEqual(launch_arguments["allowed_paths"], [str(cache.root)])
             self.assertNotIn(str(project), launch_arguments["allowed_paths"])
             self.assertFalse(launch_arguments["share"])
+            self.assertEqual(launch_arguments["server_name"], "127.0.0.1")
+            self.assertFalse(launch_arguments["inbrowser"])
 
     def test_dashboard_uses_saved_delivery_model_and_real_metrics(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

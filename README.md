@@ -73,17 +73,25 @@ install above omits PyTorch, torchvision, and Ultralytics. Install a PyTorch
 build suitable for the local or Colab runtime before using the model pipeline;
 install torchvision and Ultralytics when those components are needed.
 
-Run the dashboard locally with:
+For offline Windows execution, keep the downloaded checkpoints and demonstration
+assets in the ignored `outputs/` and `data/raw_videos/` folders, then launch:
 
 ```powershell
-$env:CRICVISION_PROJECT_DIR = (Get-Location).Path
-python app.py
+.\run_app.bat
 ```
 
-The project root can also be supplied directly to `build_dashboard()`. Model
-checkpoints and result CSVs are discovered under `outputs/`; absent files are
-shown as unavailable. Models are loaded lazily and cached. The app binds
-without creating a public Gradio share link.
+The launcher uses the project `.venv`, checks required assets and FFmpeg,
+disables CUDA, and starts the dashboard on `127.0.0.1:7860` with no public
+Gradio share link. It does not install packages or access the network. Create
+the environment and install compatible dependencies before first use; the
+installed CPU PyTorch environment can run the downloaded checkpoints without
+retraining. Double-click `run_app.bat` or run it from PowerShell.
+
+The project root defaults to the directory containing `app.py`; no
+Colab-specific path is needed. `CRICVISION_PROJECT_DIR` remains an optional
+override for Colab or other deployments. Checkpoints and result CSVs are
+discovered under `outputs/`; absent files are shown as unavailable. Models are
+loaded lazily, cached, and explicitly mapped to CPU for dashboard inference.
 
 ## Git workflow
 

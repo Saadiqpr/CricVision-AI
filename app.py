@@ -506,8 +506,8 @@ def _loss_figure(project_root: Path) -> go.Figure:
 
 @lru_cache(maxsize=4)
 def _load_model_once(checkpoint_path: str):
-    """Load each checkpoint once per process."""
-    return load_trained_model(checkpoint_path)
+    """Load each checkpoint once per process for CPU-only inference."""
+    return load_trained_model(checkpoint_path, device="cpu")
 
 
 def _find_process_video() -> Callable[..., Any] | None:
@@ -2490,10 +2490,11 @@ def build_dashboard(
 def launch_dashboard(
     project_root: str | Path | None = None,
     *,
-    server_name: str = "0.0.0.0",
+    server_name: str = "127.0.0.1",
     server_port: int = 7860,
     root_path: str | None = None,
     prevent_thread_lock: bool = True,
+    open_browser: bool = False,
 ):
     """Launch privately and allow Gradio to serve only staged display media."""
     root = resolve_project_root(project_root)
@@ -2505,6 +2506,7 @@ def launch_dashboard(
         root_path=root_path,
         allowed_paths=MediaCache(root).allowed_paths,
         prevent_thread_lock=prevent_thread_lock,
+        inbrowser=open_browser,
         theme=gr.themes.Soft(
             primary_hue="emerald",
             secondary_hue="cyan",
@@ -2515,4 +2517,4 @@ def launch_dashboard(
 
 
 if __name__ == "__main__":
-    launch_dashboard(prevent_thread_lock=False)
+    launch_dashboard(prevent_thread_lock=False, open_browser=True)
