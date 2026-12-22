@@ -30,12 +30,22 @@ start.
 - [x] Saad: implement masked Attention-LSTM and Transformer encoder models.
 - [x] Saad: integrate checkpoints, inference, and attention heatmap plotting.
 - [x] Saad: run unit tests and one-epoch CPU smoke tests for both models.
-- [ ] Saad: train both new models in Colab on the existing synthetic splits
+- [x] Saad: train both new models in Colab on the existing synthetic splits
   using the same training budget as RNN/LSTM; do not retrain the existing
   checkpoints.
-- [ ] Saad: compare all four models and the constant-velocity baseline with
+- [x] Saad: compare all four models and the constant-velocity baseline with
   pixel-space ADE/FDE (and MAE/RMSE).
 
-Previously measured Colab baselines: RNN ADE/FDE **12.57/18.88 px**;
-LSTM **14.26/20.54 px**; constant velocity **19.44/40.71 px**. New-model
-metrics remain pending Colab training.
+Previously measured synthetic Colab baselines: RNN ADE/FDE **12.57/18.88 px**;
+LSTM **14.26/20.54 px**; constant velocity **19.44/40.71 px**. The latest
+real-world result is Transformer ADE **90.02 px** across five deliveries.
+
+## Step 11: Trajectory video visualization
+
+- [x] Saad: implement visibility-aware, past-only forecasts for all four models
+  and the constant-velocity baseline.
+- [x] Saad: export annotated MP4, slow-motion replay, and side-by-side PNG plots.
+- [x] Saad: verify delivery selection, missing detections, bounce markers, and
+  video output with tests.
+- [ ] Saad: inspect outputs on the five real-world deliveries and tune the
+  presentation if needed.

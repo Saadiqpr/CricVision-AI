@@ -120,6 +120,14 @@ can be compared fairly. Both attention models expose `attention_weights`;
 `plot_attention_heatmap` saves Attention-LSTM temporal weights or a selected
 Transformer layer/head for visualization.
 
+`src/visualization/trajectory.py` provides `prepare_delivery_predictions`,
+`plot_model_comparison`, `annotate_trajectory_video`, and
+`visualize_delivery`. Pass loaded model instances and `"baseline"` in the
+predictor mapping, select a delivery ID, and provide the source video and
+trajectory CSV or DataFrame. The visualizer respects visibility masks, uses
+separate bounce-result coordinates only as a marker, and reports forecast
+error after the corresponding five-frame target horizon has played.
+
 ## Project status
 
 See [PROGRESS.md](PROGRESS.md) for the initial eight-hour plan.
