@@ -49,3 +49,14 @@ real-world result is Transformer ADE **90.02 px** across five deliveries.
   video output with tests.
 - [ ] Saad: inspect outputs on the five real-world deliveries and tune the
   presentation if needed.
+
+## Step 13: Gradio dashboard
+
+- [x] Saad: build the five-tab responsive dashboard with saved-result discovery,
+  cached checkpoint loading, video analysis, comparison, and trajectory views.
+- [x] Saad: add pending-only DRS integration sections and upload processing
+  status for the unavailable `process_video()` integration.
+- [x] Saad: verify initialization without local checkpoints or delivery assets
+  and test dynamic metrics discovery.
+- [ ] Saad: run the dashboard against mounted Google Drive checkpoints and all
+  five real deliveries.

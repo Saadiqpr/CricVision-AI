@@ -2,9 +2,11 @@
 
 CricVision AI is a university computer-vision project to track a cricket ball
 through video and predict its short-term trajectory. The repository defines
-the shared data contract, synthetic and real-data sequence pipelines, initial
-recurrent prediction models, and team workflow. Video detection, tracking, and
-the dashboard remain future implementation work.
+the shared data contract, synthetic and real-data sequence pipelines, four
+trajectory-prediction models, and team workflow. Video detection and tracking
+remain active integration work. The Gradio dashboard presents saved model
+results and available trajectory-analysis tools without inventing missing
+results.
 
 ## Research question
 
@@ -19,7 +21,7 @@ Ultralytics, Matplotlib, Plotly, Gradio, Jupyter, and ipykernel.
 
 ## Team responsibilities
 
-- **Saad:** deep learning, trajectory prediction, and the eventual interface.
+- **Saad:** deep learning, trajectory prediction, and the Gradio interface.
 - **Bilal:** computer vision, ball detection, and tracking.
 
 ## Architecture
@@ -30,6 +32,8 @@ Ultralytics, Matplotlib, Plotly, Gradio, Jupyter, and ipykernel.
 - `src/models/`: vanilla RNN, LSTM, additive Attention-LSTM, and Transformer
   encoder trajectory models.
 - `src/visualization/`: 2D trajectory, 3D simulation, and LBW visualizations.
+- `app.py`: Gradio dashboard for delivery analysis, model results, trajectories,
+  and pending DRS integration sections.
 - `notebooks/`: separate CV, deep-learning, and integration workspaces.
 - `data/`: raw and processed data locations plus the shared trajectory example.
 - `weights/`, `results/`, `tests/`, and `docs/`: model outputs, results, tests,
@@ -45,7 +49,7 @@ It will return a dictionary with `trajectory_csv`, `metadata_json`,
 `annotated_video`, `bounce_results`, `edge_results`, and `audio_waveform`.
 Unavailable optional outputs may be `None`. See [DATA_FORMAT.md](DATA_FORMAT.md)
 for the CSV and metadata contract. The function is not implemented in this
-setup step.
+repository yet; the dashboard detects it when Bilal adds the integration.
 
 ## Installation
 
@@ -67,6 +71,18 @@ The complete dependency list is in `requirements.txt`. The lightweight local
 install above omits PyTorch, torchvision, and Ultralytics. Install a PyTorch
 build suitable for the local or Colab runtime before using the model pipeline;
 install torchvision and Ultralytics when those components are needed.
+
+Run the dashboard locally with:
+
+```powershell
+$env:CRICVISION_PROJECT_DIR = (Get-Location).Path
+python app.py
+```
+
+The project root can also be supplied directly to `build_dashboard()`. Model
+checkpoints and result CSVs are discovered under `outputs/`; absent files are
+shown as unavailable. Models are loaded lazily and cached. The app binds
+without creating a public Gradio share link.
 
 ## Git workflow
 
@@ -131,6 +147,24 @@ layout and report pixel-space ADE. Annotated MP4 export requires FFmpeg with
 `libx264` and uses browser-compatible `yuv420p`; slow-motion factors from 1x to
 8x are supported. Estimated bounce markers appear only from the bounce frame
 onward, using the frame in `bounce_results.json` or the trajectory CSV.
+
+### Gradio dashboard
+
+The five dashboard tabs show project status, video analysis, saved model
+comparisons, trajectory analytics, and DRS integration status. Real evaluation
+metrics and synthetic test metrics remain separate. The dashboard reads
+`outputs/delivery_*/trajectory.csv`, metadata and bounce files,
+`outputs/trained_models/`, and the documented metrics CSVs under
+`outputs/graphs/`. Missing metrics, checkpoints, or video-analysis outputs are
+reported as unavailable rather than replaced with sample values.
+
+For Google Drive, set `CRICVISION_PROJECT_DIR` to the mounted
+`CricVision-AI` directory before importing `app.py`. Video uploads call
+Bilal's `process_video(video_path, output_dir, delivery_id=1)` when that
+integration is importable or supplied to `build_dashboard()`. Until then,
+upload processing is clearly marked as pending. UltraEdge, Virtual Hot Spot,
+3D trajectory, and LBW sections remain pending until their real analysis
+modules are connected.
 
 ## Project status
 

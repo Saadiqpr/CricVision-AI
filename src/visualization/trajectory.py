@@ -367,7 +367,7 @@ def _parse_bounce_event(
     return None, None
 
 
-def _load_bounce_event(
+def load_bounce_event(
     bounce_results: Mapping[str, Any] | Sequence[Any] | str | Path | None,
     delivery_id: int,
     *,
@@ -417,7 +417,7 @@ def _load_bounce_point(
     bounce_results: Mapping[str, Any] | Sequence[Any] | str | Path | None,
     delivery_id: int,
 ) -> tuple[float, float] | None:
-    point, _ = _load_bounce_event(bounce_results, delivery_id)
+    point, _ = load_bounce_event(bounce_results, delivery_id)
     return point
 
 
@@ -439,7 +439,7 @@ def _resolve_bounce_event(
     bounce_frame: int | None,
     bounce_results: Mapping[str, Any] | Sequence[Any] | str | Path | None,
 ) -> tuple[tuple[float, float] | None, int | None]:
-    result_point, result_frame = _load_bounce_event(
+    result_point, result_frame = load_bounce_event(
         bounce_results,
         delivery_id,
         require_point=bounce_point is None,
@@ -1228,6 +1228,8 @@ def visualize_delivery(
         "model_name": model_name,
         "origin_frame": selected_origin,
         "comparison_frame": selected_origin,
+        "bounce_point": bounce_point,
+        "bounce_frame": bounce_frame,
         "annotated_video": video_output_path,
         "comparison_plot": comparison_path,
         "prediction_records": forecasts,
