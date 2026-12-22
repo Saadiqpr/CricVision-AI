@@ -118,4 +118,4 @@ remain to be confirmed in Colab.
   type, body bytes, and denial of direct Drive-file access.
 - [x] Saad: regenerate `cricvision_src.zip` with the media cache and browser
   playback fixes.
-- [ ] Saad: commit and push the media repair to `saad-dl`.
+- [x] Saad: commit and push the media repair to `saad-dl`.
