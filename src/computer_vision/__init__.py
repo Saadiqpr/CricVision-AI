@@ -1,1 +1,1 @@
-"""Computer-vision components for cricket video analysis."""
+from .pipeline import process_video

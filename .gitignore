@@ -27,6 +27,10 @@ data/processed/*
 *.mkv
 *.webm
 *.wav
+*.zip
+*.png
+*.jpg
+*.jpeg
 
 # Generated outputs and trained weights
 results/*
