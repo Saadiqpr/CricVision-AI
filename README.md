@@ -27,8 +27,8 @@ Ultralytics, Matplotlib, Plotly, Gradio, Jupyter, and ipykernel.
 - `src/computer_vision/`: preprocessing, detection, tracking, bounce, and edge
   analysis.
 - `src/prediction/`: trajectory dataset, masked training, evaluation, and inference.
-- `src/models/`: vanilla RNN and LSTM sequence models; Attention and Transformer
-  models are future work.
+- `src/models/`: vanilla RNN, LSTM, additive Attention-LSTM, and Transformer
+  encoder trajectory models.
 - `src/visualization/`: 2D trajectory, 3D simulation, and LBW visualizations.
 - `notebooks/`: separate CV, deep-learning, and integration workspaces.
 - `data/`: raw and processed data locations plus the shared trajectory example.
@@ -63,10 +63,10 @@ Install the lightweight local development dependencies:
 python -m pip install numpy pandas opencv-python scipy matplotlib scikit-learn plotly gradio jupyter ipykernel
 ```
 
-The complete dependency list is in `requirements.txt`. PyTorch, torchvision,
-and Ultralytics are included there but intentionally not installed locally by
-the setup: install them in Google Colab, or choose an appropriate local build
-when GPU support is available.
+The complete dependency list is in `requirements.txt`. The lightweight local
+install above omits PyTorch, torchvision, and Ultralytics. Install a PyTorch
+build suitable for the local or Colab runtime before using the model pipeline;
+install torchvision and Ultralytics when those components are needed.
 
 ## Git workflow
 
@@ -97,7 +97,7 @@ videos, credentials, generated results, or trained model weights.
 5. Save notebooks, metrics, and small reproducible examples back to your
    feature branch. Keep large datasets and model weights out of Git.
 
-### RNN and LSTM training
+### Sequence model training and comparison
 
 The existing compressed dataset at
 `data/trajectories/trajectory_sequences.npz` contains `X_*`, `y_*`,
@@ -113,6 +113,12 @@ evaluation set and must not be added to synthetic training splits.
 visibility mask, and the video's width and height. It returns five future
 positions in that video's pixel coordinates, including when a delivery uses
 a resolution different from the synthetic training videos.
+
+The RNN, LSTM, Attention-LSTM, and Transformer share the same training
+pipeline and split arrays so their training budgets and pixel-space metrics
+can be compared fairly. Both attention models expose `attention_weights`;
+`plot_attention_heatmap` saves Attention-LSTM temporal weights or a selected
+Transformer layer/head for visualization.
 
 ## Project status
 

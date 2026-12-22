@@ -207,3 +207,59 @@ def plot_prediction_comparison(
     figure.savefig(output_path, dpi=160)
     plt.close(figure)
     return output_path
+
+
+def plot_attention_heatmap(
+    attention_weights: np.ndarray,
+    output_path: str | Path,
+    *,
+    sample_index: int = 0,
+    layer: int = 0,
+    head: int = 0,
+) -> Path:
+    """Save an attention heatmap from Attention-LSTM or Transformer weights.
+
+    Attention-LSTM weights use shape ``(batch, time)``. Transformer weights
+    use shape ``(layers, batch, heads, query, key)``.
+    """
+    import matplotlib.pyplot as plt
+
+    if hasattr(attention_weights, "detach"):
+        attention_weights = attention_weights.detach().cpu().numpy()
+    weights = np.asarray(attention_weights, dtype=np.float64)
+    if weights.ndim == 2:
+        if not 0 <= sample_index < weights.shape[0]:
+            raise IndexError("sample_index is outside the attention batch")
+        heatmap = weights[sample_index][None, :]
+        query_label = "Context"
+    elif weights.ndim == 5:
+        if not 0 <= layer < weights.shape[0]:
+            raise IndexError("layer is outside the attention weights")
+        if not 0 <= sample_index < weights.shape[1]:
+            raise IndexError("sample_index is outside the attention batch")
+        if not 0 <= head < weights.shape[2]:
+            raise IndexError("head is outside the attention weights")
+        heatmap = weights[layer, sample_index, head]
+        query_label = "Query frame"
+    else:
+        raise ValueError(
+            "attention_weights must have shape (batch, time) or "
+            "(layers, batch, heads, query, key)"
+        )
+    if heatmap.ndim != 2 or not np.isfinite(heatmap).all():
+        raise ValueError("attention weights must be a finite two-dimensional map")
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    figure, axis = plt.subplots(figsize=(8, 5))
+    image = axis.imshow(heatmap, aspect="auto", interpolation="nearest", cmap="viridis")
+    axis.set(
+        title="Temporal Attention Weights",
+        xlabel="Input key frame",
+        ylabel=query_label,
+    )
+    figure.colorbar(image, ax=axis, label="Attention weight")
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
+    return output_path

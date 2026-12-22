@@ -9,9 +9,12 @@ import torch
 
 from src.models.lstm import LSTMModel
 from src.models.rnn import RNNModel
+from src.models.attention_lstm import AttentionLSTMModel
+from src.models.transformer import TransformerModel
 from src.prediction.evaluate import (
     compute_trajectory_metrics,
     constant_velocity_baseline,
+    plot_attention_heatmap,
     plot_prediction_comparison,
 )
 from src.prediction.predict import (
@@ -197,6 +200,122 @@ class TrajectoryModelTests(unittest.TestCase):
                 ).shape,
                 (2, 5, 2),
             )
+
+    def test_attention_models_mask_missing_and_fully_missing_inputs(self):
+        torch.manual_seed(23)
+        coordinates = torch.rand(3, 10, 2)
+        visibility_mask = torch.ones(3, 10, dtype=torch.bool)
+        visibility_mask[0] = False
+        visibility_mask[1, [2, 7]] = False
+        coordinates[~visibility_mask] = float("nan")
+
+        for model_type in (AttentionLSTMModel, TransformerModel):
+            with self.subTest(model=model_type.__name__):
+                model = model_type()
+                model.eval()
+                if model_type is AttentionLSTMModel:
+                    self.assertEqual(model.hidden_size, 64)
+                    self.assertEqual(model.num_layers, 2)
+                    self.assertEqual(model.dropout, 0.2)
+                else:
+                    self.assertEqual(model.input_embedding_dim, 64)
+                    self.assertEqual(model.num_heads, 4)
+                    self.assertEqual(model.num_layers, 2)
+                    self.assertEqual(model.feedforward_dim, 128)
+                    self.assertEqual(model.dropout, 0.1)
+                predictions = model(coordinates, visibility_mask)
+                self.assertEqual(predictions.shape, (3, 5, 2))
+                self.assertTrue(torch.isfinite(predictions).all())
+                attention = model.attention_weights
+                self.assertIsNotNone(attention)
+                self.assertTrue(torch.isfinite(attention).all())
+
+                if model_type is AttentionLSTMModel:
+                    self.assertEqual(attention.shape, (3, 10))
+                    self.assertAlmostEqual(
+                        float(attention[1, visibility_mask[1]].sum()),
+                        1.0,
+                        places=5,
+                    )
+                    self.assertTrue(torch.equal(attention[1, ~visibility_mask[1]], torch.zeros(2)))
+                    self.assertAlmostEqual(float(attention[0].sum()), 1.0, places=5)
+                else:
+                    self.assertEqual(attention.shape, (2, 3, 4, 10, 10))
+                    torch.testing.assert_close(
+                        attention.sum(dim=-1),
+                        torch.ones(2, 3, 4, 10),
+                        atol=1e-5,
+                        rtol=1e-5,
+                    )
+                    masked_key_weights = torch.index_select(
+                        attention[:, 1],
+                        dim=-1,
+                        index=torch.tensor([2, 7]),
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            masked_key_weights,
+                            torch.zeros_like(masked_key_weights),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            attention[:, 0, :, :, 1:],
+                            torch.zeros_like(attention[:, 0, :, :, 1:]),
+                        )
+                    )
+
+    def test_attention_models_train_reload_and_export_heatmaps(self):
+        rng = np.random.default_rng(31)
+        train_split = {
+            "X": rng.random((4, 10, 2), dtype=np.float32),
+            "y": rng.random((4, 5, 2), dtype=np.float32),
+            "X_mask": np.ones((4, 10), dtype=bool),
+            "y_mask": np.ones((4, 5), dtype=bool),
+        }
+        validation_split = {
+            "X": rng.random((2, 10, 2), dtype=np.float32),
+            "y": rng.random((2, 5, 2), dtype=np.float32),
+            "X_mask": np.ones((2, 10), dtype=bool),
+            "y_mask": np.ones((2, 5), dtype=bool),
+        }
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            for model_type, name in (
+                (AttentionLSTMModel, "attention_lstm"),
+                (TransformerModel, "transformer"),
+            ):
+                with self.subTest(model=name):
+                    set_random_seed(37)
+                    model = model_type()
+                    result = train_model(
+                        model,
+                        train_split,
+                        validation_split,
+                        root / f"{name}.pt",
+                        batch_size=4,
+                        max_epochs=1,
+                        patience=1,
+                        seed=37,
+                        device="cpu",
+                    )
+                    self.assertTrue(result["checkpoint_path"].is_file())
+                    self.assertTrue(result["loss_plot_path"].is_file())
+
+                    restored = load_trained_model(result["checkpoint_path"], device="cpu")
+                    predictions = predict_normalized_batch(
+                        restored,
+                        validation_split["X"],
+                        validation_split["X_mask"],
+                    )
+                    self.assertEqual(predictions.shape, (2, 5, 2))
+                    heatmap_path = plot_attention_heatmap(
+                        restored.attention_weights,
+                        root / f"{name}_attention.png",
+                        sample_index=0,
+                    )
+                    self.assertTrue(heatmap_path.is_file())
 
 
 if __name__ == "__main__":

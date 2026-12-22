@@ -6,12 +6,12 @@ start.
 
 | Done | Deadline | Priority | Owner | Deliverable |
 | --- | --- | --- | --- | --- |
-| [ ] | Hour 1 | P0 | Saad + Bilal | Environment, branches, collaboration access, and shared CSV contract |
+| [x] | Hour 1 | P0 | Saad + Bilal | Environment, branches, collaboration access, and shared CSV contract |
 | [ ] | Hour 2 | P1 | Bilal | Video input/preprocessing and initial ball-detection experiment |
 | [ ] | Hour 3 | P1 | Bilal | Frame-to-frame tracking and trajectory CSV export |
 | [ ] | Hour 4 | P1 | Bilal | Bounce/edge analysis and annotated-video prototype |
-| [ ] | Hour 5 | P1 | Saad | Sequence dataset, train/validation split, and baseline model |
-| [ ] | Hour 6 | P1 | Saad | Train and evaluate short-horizon trajectory predictions |
+| [x] | Hour 5 | P1 | Saad | Sequence dataset, train/validation split, and baseline model |
+| [x] | Hour 6 | P1 | Saad | Train and evaluate short-horizon trajectory predictions |
 | [ ] | Hour 7 | P2 | Saad + Bilal | Connect CV outputs to prediction and produce visual results |
 | [ ] | Hour 8 | P2 | Saad + Bilal | Smoke test, document limitations, prepare final demonstration |
 
@@ -24,3 +24,18 @@ start.
   computer-vision tasks.
 - [ ] Saad: switch to `saad-dl` and begin the Hour 5 prediction tasks once the
   shared data contract and CV output are agreed.
+
+## Step 8: Attention and Transformer models
+
+- [x] Saad: implement masked Attention-LSTM and Transformer encoder models.
+- [x] Saad: integrate checkpoints, inference, and attention heatmap plotting.
+- [x] Saad: run unit tests and one-epoch CPU smoke tests for both models.
+- [ ] Saad: train both new models in Colab on the existing synthetic splits
+  using the same training budget as RNN/LSTM; do not retrain the existing
+  checkpoints.
+- [ ] Saad: compare all four models and the constant-velocity baseline with
+  pixel-space ADE/FDE (and MAE/RMSE).
+
+Previously measured Colab baselines: RNN ADE/FDE **12.57/18.88 px**;
+LSTM **14.26/20.54 px**; constant velocity **19.44/40.71 px**. New-model
+metrics remain pending Colab training.

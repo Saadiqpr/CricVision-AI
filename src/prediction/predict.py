@@ -7,13 +7,17 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from src.models.attention_lstm import AttentionLSTMModel
 from src.models.lstm import LSTMModel
 from src.models.rnn import RNNModel
+from src.models.transformer import TransformerModel
 
 
 MODEL_CLASSES = {
+    "AttentionLSTMModel": AttentionLSTMModel,
     "RNNModel": RNNModel,
     "LSTMModel": LSTMModel,
+    "TransformerModel": TransformerModel,
 }
 
 

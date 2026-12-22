@@ -35,8 +35,26 @@ class TrajectorySequenceModel(nn.Module):
         coordinates: torch.Tensor,
         visibility_mask: torch.Tensor | None,
     ) -> torch.Tensor:
+        visibility_mask = self._prepare_visibility_mask(coordinates, visibility_mask)
+        if not torch.isfinite(coordinates[visibility_mask]).all():
+            raise ValueError("visible input coordinates must be finite")
+        mask_features = visibility_mask.to(dtype=coordinates.dtype).unsqueeze(-1)
+        masked_coordinates = torch.where(
+            visibility_mask.unsqueeze(-1),
+            coordinates,
+            torch.zeros_like(coordinates),
+        )
+        return torch.cat((masked_coordinates, mask_features), dim=-1)
+
+    def _prepare_visibility_mask(
+        self,
+        coordinates: torch.Tensor,
+        visibility_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
         if coordinates.ndim != 3 or coordinates.shape[-1] != 2:
             raise ValueError("coordinates must have shape (batch, time, 2)")
+        if coordinates.shape[1] < 1:
+            raise ValueError("coordinate sequences must contain at least one frame")
         if visibility_mask is None:
             visibility_mask = torch.ones(
                 coordinates.shape[:2],
@@ -47,16 +65,7 @@ class TrajectorySequenceModel(nn.Module):
             if visibility_mask.shape != coordinates.shape[:2]:
                 raise ValueError("visibility_mask must match the batch and time dimensions")
             visibility_mask = visibility_mask.to(device=coordinates.device, dtype=torch.bool)
-
-        if not torch.isfinite(coordinates[visibility_mask]).all():
-            raise ValueError("visible input coordinates must be finite")
-        mask_features = visibility_mask.to(dtype=coordinates.dtype).unsqueeze(-1)
-        masked_coordinates = torch.where(
-            visibility_mask.unsqueeze(-1),
-            coordinates,
-            torch.zeros_like(coordinates),
-        )
-        return torch.cat((masked_coordinates, mask_features), dim=-1)
+        return visibility_mask
 
     def _project_prediction(self, final_state: torch.Tensor) -> torch.Tensor:
         batch_size = final_state.shape[0]
