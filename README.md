@@ -65,7 +65,7 @@ python -m pip install --upgrade pip
 Install the lightweight local development dependencies:
 
 ```powershell
-python -m pip install numpy pandas opencv-python scipy matplotlib scikit-learn plotly gradio jupyter ipykernel
+python -m pip install numpy pandas opencv-python Pillow scipy matplotlib scikit-learn plotly gradio jupyter ipykernel
 ```
 
 The complete dependency list is in `requirements.txt`. The lightweight local
@@ -177,41 +177,72 @@ For Google Drive, set `CRICVISION_PROJECT_DIR` to the mounted
 available on `PATH` for upload previews and media timing. The app always starts
 with `share=False`; public sharing is disabled.
 
+The dashboard stages approved display media in a content-addressed runtime
+cache under the system temporary directory. Gradio receives only that cache
+directory in `allowed_paths`; it never receives the Google Drive project root.
+Images are decoded to PIL before display. Audio is validated as PCM WAV, and
+videos are verified or transcoded to H.264/yuv420p. Small media also has an
+inline data-URI fallback for private proxy sessions. The browser-facing
+`/gradio_api/file=` route is covered by tests for HTTP status, response body,
+and audio/video content types.
+
 #### Colab installation and launch
 
-Mount Drive and set the project directory:
+Mount Drive. Keep the application files on Colab's local runtime and the
+datasets, reviewed deliveries, and trained weights on Drive:
 
 ```python
 from google.colab import drive
 drive.mount("/content/drive")
 
 from pathlib import Path
+APP_DIR = Path("/content/CricVision_Final")
 PROJECT_DIR = Path("/content/drive/MyDrive/CricVision-AI")
+APP_DIR.mkdir(parents=True, exist_ok=True)
 ```
 
-Install FFmpeg and the project dependencies:
+If you are relaunching from the regenerated archive, first copy
+`cricvision_src.zip` into the Drive project folder:
+
+```python
+import zipfile
+with zipfile.ZipFile(PROJECT_DIR / "cricvision_src.zip") as archive:
+    archive.extractall(APP_DIR)
+```
+
+Install FFmpeg and the requirements bundled with the application:
 
 ```bash
 !apt-get -qq update && apt-get -qq install -y ffmpeg
-!python -m pip install -r /content/drive/MyDrive/CricVision-AI/requirements.txt
+!python -m pip install -r /content/CricVision_Final/requirements.txt
 ```
 
-Launch without public sharing:
+Launch privately, then display the Colab port proxy in a separate cell:
 
 ```python
 import os
 import sys
 os.environ["CRICVISION_PROJECT_DIR"] = str(PROJECT_DIR)
-sys.path.insert(0, str(PROJECT_DIR))
+sys.path.insert(0, str(APP_DIR))
 
-from app import build_dashboard
-demo = build_dashboard(PROJECT_DIR)
-demo.queue().launch(share=False)
+from app import launch_dashboard
+launch_dashboard(
+    PROJECT_DIR,
+    server_name="0.0.0.0",
+    server_port=7860,
+    prevent_thread_lock=True,
+)
+```
+
+```python
+from google.colab import output
+output.serve_kernel_port_as_iframe(7860, height=1000)
 ```
 
 Install a PyTorch build suitable for the selected Colab runtime before the
 requirements file if Colab's preinstalled build is not appropriate. Keep
-uploads and generated results in the mounted Drive project folder.
+uploads and generated results in the mounted Drive project folder. The launch
+helper sets `share=False` and allows access only to the local media cache.
 
 The DRS tab reads the separate `outputs/ultraedge/` folder for
 `original_audio.wav`, `audio_waveform.png`, `spike_detection.png`, and

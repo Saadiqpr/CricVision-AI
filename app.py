@@ -21,6 +21,7 @@ import plotly.graph_objects as go
 
 from src.prediction.predict import load_trained_model, predict_normalized_batch
 from src.visualization.lbw import simulate_lbw
+from src.visualization.media import MediaCache, MediaError, embedded_media_html
 from src.visualization.simulation_3d import build_trajectory_3d_figure
 from src.visualization.trajectory import (
     load_bounce_event,
@@ -93,6 +94,22 @@ body, .gradio-container {
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 .gradio-container { max-width: 1500px !important; }
+.tabs { border-color: #203849 !important; }
+.tab-nav button {
+  color: #a9bdcb !important;
+  border-radius: 12px 12px 0 0 !important;
+  font-weight: 650 !important;
+}
+.tab-nav button.selected {
+  color: #12c98a !important;
+  border-color: #12c98a !important;
+  background: #102334 !important;
+}
+.block, .panel, .form {
+  background: #0c1a29 !important;
+  border-color: #203849 !important;
+  border-radius: 16px !important;
+}
 .cric-header {
   background: radial-gradient(circle at 85% 20%, #123a49 0, transparent 38%),
               linear-gradient(125deg, #0b1c2e, #10293a);
@@ -111,6 +128,18 @@ body, .gradio-container {
 }
 .metric-card { min-height: 112px; }
 .metric-card label, .muted { color: var(--cric-muted) !important; }
+.content-card {
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .18);
+}
+.content-card h2, .content-card h3 {
+  color: #e8f1f7 !important;
+  letter-spacing: .01em;
+}
+.prose a { color: #33d6e8 !important; }
+input, textarea, select {
+  background: #0b1a29 !important;
+  border-color: #294356 !important;
+}
 button.primary {
   background: linear-gradient(90deg, #0eaa75, #12c98a) !important;
   border: 0 !important;
@@ -120,6 +149,12 @@ button.primary {
 .pending-pill {
   display: inline-block; border: 1px solid #456071; border-radius: 999px;
   color: #b7c8d4; padding: 4px 10px; font-size: .82rem;
+}
+.media-note {
+  color: #9db1c2;
+  border-left: 3px solid #12c98a;
+  padding: 8px 12px;
+  background: #0c1a29;
 }
 .drs-card {
   background: #101f30; border: 1px solid #203849; border-radius: 16px;
@@ -350,6 +385,20 @@ def _max_delivery_frame(deliveries: dict[int, dict[str, Path]]) -> int:
         except (OSError, KeyError, TypeError, ValueError, pd.errors.ParserError):
             continue
     return max(maximum, 1)
+
+
+def _preferred_delivery_frame(delivery: dict[str, Path]) -> tuple[int, int]:
+    """Return a delivery's slider bound and a complete-horizon default origin."""
+    try:
+        frames = pd.to_numeric(
+            pd.read_csv(delivery["trajectory"])["frame"],
+            errors="coerce",
+        ).dropna()
+        maximum = max(0, int(frames.max())) if not frames.empty else 0
+    except (OSError, KeyError, TypeError, ValueError, pd.errors.ParserError):
+        maximum = 0
+    preferred = min(maximum, max(9, maximum - 5)) if maximum >= 9 else 0
+    return maximum, preferred
 
 
 def _empty_figure(message: str) -> go.Figure:
@@ -1144,7 +1193,50 @@ def _display_boolean(value: Any) -> bool | None:
     return None
 
 
-def _ultraedge_view(project_root: Path) -> tuple[Any, Any, Any, Any, str, str]:
+def _stage_image_for_display(
+    media: MediaCache,
+    source: Path | None,
+    label: str,
+    status_parts: list[str],
+):
+    if source is None or not source.is_file():
+        return None
+    try:
+        return media.image(source)
+    except (OSError, MediaError, ValueError) as error:
+        status_parts.append(f"{label} could not be decoded: {error}")
+        return None
+
+
+def _video_fallback_html(
+    original_video: str | Path | None,
+    annotated_video: str | Path | None,
+) -> str:
+    fallback_parts = []
+    for label, path in (
+        ("Original video", original_video),
+        ("Annotated video", annotated_video),
+    ):
+        if path is not None:
+            fallback_parts.append(
+                f"<section><h3>{label}</h3>"
+                f"{embedded_media_html(path, 'video')}</section>"
+            )
+    if not fallback_parts:
+        return '<p class="media-note">Embedded video fallback is unavailable.</p>'
+    return (
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));'
+        'gap:16px;background:#071321;padding:12px;border-radius:14px">'
+        + "".join(fallback_parts)
+        + "</div>"
+    )
+
+
+def _ultraedge_view(
+    project_root: Path,
+    media: MediaCache | None = None,
+) -> tuple[Any, Any, Any, Any, str, str]:
+    media = media or MediaCache(project_root)
     folder = project_root / "outputs" / "ultraedge"
     audio = folder / "original_audio.wav"
     waveform = folder / "audio_waveform.png"
@@ -1160,6 +1252,24 @@ def _ultraedge_view(project_root: Path) -> tuple[Any, Any, Any, Any, str, str]:
         status_parts.append(json_error)
     else:
         status_parts.append("Loaded edge_results.json.")
+    staged_audio = None
+    if audio.is_file():
+        try:
+            staged_audio = media.audio(audio)
+        except (OSError, MediaError) as error:
+            status_parts.append(f"Audio could not be decoded for playback: {error}")
+    staged_waveform = _stage_image_for_display(
+        media,
+        waveform if waveform.is_file() else None,
+        "audio_waveform.png",
+        status_parts,
+    )
+    staged_spikes = _stage_image_for_display(
+        media,
+        spikes if spikes.is_file() else None,
+        "spike_detection.png",
+        status_parts,
+    )
 
     timing_message = "Audio-visual timing difference unavailable."
     if result is not None:
@@ -1201,9 +1311,9 @@ def _ultraedge_view(project_root: Path) -> tuple[Any, Any, Any, Any, str, str]:
                 f"`{result['contact_status']}`."
             )
     return (
-        str(audio) if audio.is_file() else None,
-        str(waveform) if waveform.is_file() else None,
-        str(spikes) if spikes.is_file() else None,
+        str(staged_audio) if staged_audio else None,
+        staged_waveform,
+        staged_spikes,
         result,
         "  \n".join(status_parts),
         timing_message,
@@ -1232,7 +1342,11 @@ def _path_from_result(
     return None
 
 
-def _hotspot_view(project_root: Path) -> tuple[Any, Any, Any, str, str]:
+def _hotspot_view(
+    project_root: Path,
+    media: MediaCache | None = None,
+) -> tuple[Any, Any, Any, str, str]:
+    media = media or MediaCache(project_root)
     folder = project_root / "outputs" / "virtual_hotspot"
     result, json_error = _read_result_json(folder / "hotspot_results.json")
     highlighted = folder / "virtual_hotspot.png"
@@ -1314,8 +1428,9 @@ def _hotspot_view(project_root: Path) -> tuple[Any, Any, Any, str, str]:
                     capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
                     success, image = capture.read()
                     if success:
-                        original_path = folder / "dashboard_reference_frame.png"
-                        folder.mkdir(parents=True, exist_ok=True)
+                        image_folder = media.root / "images"
+                        image_folder.mkdir(parents=True, exist_ok=True)
+                        original_path = image_folder / "dashboard_reference_frame.png"
                         if cv2.imwrite(str(original_path), image):
                             original = original_path
                 except (TypeError, ValueError, OSError, cv2.error):
@@ -1331,22 +1446,41 @@ def _hotspot_view(project_root: Path) -> tuple[Any, Any, Any, str, str]:
         status_parts.append("Loaded hotspot_results.json.")
     elif json_error:
         status_parts.append(json_error)
-    status_parts.append(
-        "Separate match reference frame loaded."
-        if original is not None
-        else (
+    used_combined_fallback = original is None and highlighted.is_file()
+    if used_combined_fallback:
+        original = highlighted
+    staged_original = _stage_image_for_display(
+        media,
+        original,
+        "Virtual Hot Spot reference",
+        status_parts,
+    )
+    staged_highlighted = _stage_image_for_display(
+        media,
+        highlighted if highlighted.is_file() else None,
+        "virtual_hotspot.png",
+        status_parts,
+    )
+    if used_combined_fallback and staged_original is not None:
+        status_parts.append(
+            "Separate reference frame unavailable; displaying the combined "
+            "virtual_hotspot.png as the reference fallback."
+        )
+    elif staged_original is not None:
+        status_parts.append("Separate match reference frame loaded.")
+    else:
+        status_parts.append(
             "Original frame unavailable. Provide a reference image or configure "
             "CRICVISION_HOTSPOT_VIDEO for the separate match video."
         )
-    )
     status_parts.append(
         "Highlighted image available."
-        if highlighted.is_file()
+        if staged_highlighted is not None
         else "virtual_hotspot.png not found."
     )
     return (
-        str(original) if original else None,
-        str(highlighted) if highlighted.is_file() else None,
+        staged_original,
+        staged_highlighted,
         result,
         "  \n".join(status_parts),
         summary,
@@ -1360,6 +1494,7 @@ def build_dashboard(
 ) -> gr.Blocks:
     """Create the dashboard without requiring trained weights or real videos."""
     root = resolve_project_root(project_root)
+    media_cache = MediaCache(root)
     snapshot = _project_snapshot(root)
     deliveries = snapshot["deliveries"]
     models = snapshot["models"]
@@ -1401,12 +1536,33 @@ def build_dashboard(
     initial_reviewed_delivery = (
         reviewed_delivery_choices[0][1] if reviewed_delivery_choices else None
     )
-    initial_model = model_choices[0] if model_choices else None
+    initial_model = (
+        "Transformer"
+        if "Transformer" in model_choices
+        else model_choices[0]
+        if model_choices
+        else None
+    )
     initial_video_model = initial_model or ("Baseline" if reviewed_delivery_choices else None)
-    loss_gallery = [
-        (str(path), path.name)
-        for path in snapshot["loss_images"]
-    ]
+    if initial_delivery and deliveries:
+        initial_delivery_id = _delivery_id_from_choice(initial_delivery)
+        initial_frame = (
+            _preferred_delivery_frame(deliveries[initial_delivery_id])[1]
+            if initial_delivery_id in deliveries
+            else 0
+        )
+    else:
+        initial_frame = 0
+    loss_gallery: list[tuple[Any, str]] = []
+    loss_image_issues: list[str] = []
+    for path in snapshot["loss_images"]:
+        try:
+            image = media_cache.image(path)
+        except (OSError, MediaError, ValueError) as error:
+            loss_image_issues.append(f"{path.name}: {error}")
+            continue
+        if image is not None:
+            loss_gallery.append((image, path.name))
     processor = process_video_func
 
     with gr.Blocks(title="CricVision AI") as app:
@@ -1518,6 +1674,14 @@ def build_dashboard(
                 with gr.Row():
                     original_video = gr.Video(label="Original video")
                     annotated_video = gr.Video(label="Annotated prediction video")
+                with gr.Accordion(
+                    "Embedded playback fallback for private proxy sessions",
+                    open=False,
+                ):
+                    video_inline_fallback = gr.HTML(
+                        '<p class="media-note">Analyze a delivery to prepare an '
+                        "inline fallback for small videos.</p>"
+                    )
                 with gr.Row():
                     download_file = gr.File(label="Download processed video")
                     bounce_output = gr.Markdown()
@@ -1579,12 +1743,14 @@ def build_dashboard(
                                 raise FileNotFoundError("Upload a video for experimental analysis.")
                             video_processor = processor or _find_process_video()
                             if video_processor is None:
+                                source_display = media_cache.video(upload_path)
                                 return (
                                     "**Experimental processing unavailable:** Bilal's "
                                     "`process_video()` integration could not be imported.",
-                                    str(upload_path),
+                                    str(source_display) if source_display else None,
                                     None,
                                     None,
+                                    _video_fallback_html(source_display, None),
                                     "**Estimated bounce:** unavailable.",
                                     "**Prediction suppressed:** tracking did not run.",
                                     None,
@@ -1604,11 +1770,16 @@ def build_dashboard(
                                 float(slow_factor),
                                 tracking_config=config,
                             )
+                            source_display = media_cache.video(result["source_video"])
+                            annotated_display = media_cache.video(
+                                result["annotated_video"]
+                            )
                             return (
                                 result["status"],
-                                result["source_video"],
-                                result["annotated_video"],
-                                result["download_file"],
+                                str(source_display) if source_display else None,
+                                str(annotated_display) if annotated_display else None,
+                                str(annotated_display) if annotated_display else None,
+                                _video_fallback_html(source_display, annotated_display),
                                 result["bounce_message"],
                                 result["prediction_message"],
                                 result["coverage"],
@@ -1687,12 +1858,17 @@ def build_dashboard(
                             if forecast["prediction_error_px"] is not None
                             else "**Prediction ADE:** unavailable (no visible future targets)."
                         )
+                        source_display = media_cache.video(source_video)
+                        annotated_display = media_cache.video(
+                            artifacts["annotated_video"]
+                        )
                         return (
                             f"Reviewed delivery complete — Delivery {delivery_id:02d}, "
                             f"forecast origin {artifacts['origin_frame']}.",
-                            str(source_video),
-                            str(artifacts["annotated_video"]),
-                            str(artifacts["annotated_video"]),
+                            str(source_display) if source_display else None,
+                            str(annotated_display) if annotated_display else None,
+                            str(annotated_display) if annotated_display else None,
+                            _video_fallback_html(source_display, annotated_display),
                             bounce_text,
                             error_text,
                             None,
@@ -1707,18 +1883,23 @@ def build_dashboard(
                         ValueError,
                         RuntimeError,
                     ) as error:
-                        original = (
+                        original_path = (
                             upload_path
                             if mode == EXPERIMENTAL_MODE and upload_path
                             else str(source_video)
                             if source_video and source_video.is_file()
                             else None
                         )
+                        try:
+                            original = media_cache.video(original_path)
+                        except (OSError, MediaError):
+                            original = None
                         return (
                             f"**Analysis unavailable:** {error}",
-                            original,
+                            str(original) if original else None,
                             None,
                             None,
+                            _video_fallback_html(original, None),
                             "**Estimated bounce:** unavailable.",
                             "**Prediction unavailable.**",
                             None,
@@ -1741,6 +1922,7 @@ def build_dashboard(
                         original_video,
                         annotated_video,
                         download_file,
+                        video_inline_fallback,
                         bounce_output,
                         error_output,
                         tracking_coverage,
@@ -1806,8 +1988,13 @@ def build_dashboard(
                     label="Saved training loss graphs",
                     columns=3,
                     height=320,
-                    type="filepath",
+                    type="pil",
                 )
+                if loss_image_issues:
+                    gr.Markdown(
+                        "**Some saved loss images could not be decoded:**\n"
+                        + "\n".join(f"- {issue}" for issue in loss_image_issues)
+                    )
 
             with gr.Tab("Trajectory Analytics"):
                 with gr.Row():
@@ -1824,11 +2011,14 @@ def build_dashboard(
                     analytics_frame = gr.Slider(
                         minimum=0,
                         maximum=_max_delivery_frame(deliveries),
-                        value=0,
+                        value=initial_frame,
                         step=1,
                         label="Forecast origin frame",
                     )
-                analytics_button = gr.Button("Load trajectory analytics")
+                analytics_button = gr.Button(
+                    "Reload trajectory analytics",
+                    variant="secondary",
+                )
                 analytics_status = gr.Markdown()
                 trajectory_plot = gr.Plot(label="Actual versus predicted trajectory")
                 with gr.Row():
@@ -1836,30 +2026,22 @@ def build_dashboard(
                     y_plot = gr.Plot(label="Y coordinate")
                 attention_image = gr.Image(
                     label="Attention heatmap",
-                    type="filepath",
+                    type="pil",
                 )
 
                 def update_frame_range(delivery_choice: str | None):
                     delivery_id = _delivery_id_from_choice(delivery_choice)
                     if delivery_id not in deliveries:
                         return gr.update(minimum=0, maximum=1, value=0, step=1)
-                    trajectory_path = deliveries[delivery_id]["trajectory"]
-                    try:
-                        maximum = int(pd.read_csv(trajectory_path)["frame"].max())
-                    except (OSError, ValueError, KeyError, pd.errors.ParserError):
-                        maximum = 0
+                    maximum, preferred = _preferred_delivery_frame(
+                        deliveries[delivery_id]
+                    )
                     return gr.update(
                         minimum=0,
                         maximum=max(maximum, 1),
-                        value=0,
+                        value=preferred,
                         step=1,
                     )
-
-                analytics_delivery.change(
-                    update_frame_range,
-                    inputs=[analytics_delivery],
-                    outputs=[analytics_frame],
-                )
 
                 def show_analytics(
                     delivery_choice: str | None,
@@ -1927,6 +2109,11 @@ def build_dashboard(
                                     head=0,
                                 )
                                 attention_message = "Attention heatmap generated from the selected input window."
+                        attention_image_value = (
+                            media_cache.image(attention_file)
+                            if attention_file is not None
+                            else None
+                        )
                         error = selected_forecast["prediction_error_px"]
                         error_message = (
                             f"Using origin frame {origin}. Pixel-space ADE: "
@@ -1939,7 +2126,7 @@ def build_dashboard(
                             xy,
                             x_chart,
                             y_chart,
-                            str(attention_file) if attention_file else None,
+                            attention_image_value,
                         )
                     except (
                         FileNotFoundError,
@@ -1952,6 +2139,65 @@ def build_dashboard(
                         blank = _empty_figure(str(error))
                         return f"**Analytics unavailable:** {error}", blank, blank, blank, None
 
+                def load_selected_delivery_analytics(
+                    delivery_choice: str | None,
+                    model_name: str | None,
+                ):
+                    slider_update = update_frame_range(delivery_choice)
+                    frame_value = slider_update.get("value", 0)
+                    outputs = show_analytics(
+                        delivery_choice,
+                        frame_value,
+                        model_name,
+                    )
+                    return slider_update, *outputs
+
+                analytics_delivery.change(
+                    load_selected_delivery_analytics,
+                    inputs=[analytics_delivery, analytics_model],
+                    outputs=[
+                        analytics_frame,
+                        analytics_status,
+                        trajectory_plot,
+                        x_plot,
+                        y_plot,
+                        attention_image,
+                    ],
+                )
+                app.load(
+                    load_selected_delivery_analytics,
+                    inputs=[analytics_delivery, analytics_model],
+                    outputs=[
+                        analytics_frame,
+                        analytics_status,
+                        trajectory_plot,
+                        x_plot,
+                        y_plot,
+                        attention_image,
+                    ],
+                )
+                analytics_frame.change(
+                    show_analytics,
+                    inputs=[analytics_delivery, analytics_frame, analytics_model],
+                    outputs=[
+                        analytics_status,
+                        trajectory_plot,
+                        x_plot,
+                        y_plot,
+                        attention_image,
+                    ],
+                )
+                analytics_model.change(
+                    show_analytics,
+                    inputs=[analytics_delivery, analytics_frame, analytics_model],
+                    outputs=[
+                        analytics_status,
+                        trajectory_plot,
+                        x_plot,
+                        y_plot,
+                        attention_image,
+                    ],
+                )
                 analytics_button.click(
                     show_analytics,
                     inputs=[analytics_delivery, analytics_frame, analytics_model],
@@ -1970,7 +2216,7 @@ def build_dashboard(
                     "Saved UltraEdge and Virtual Hot Spot outputs are displayed as "
                     "provided; neither confirms contact or a review outcome."
                 )
-                ultraedge_initial = _ultraedge_view(root)
+                ultraedge_initial = _ultraedge_view(root, media_cache)
                 gr.Markdown("## UltraEdge — saved audio analysis")
                 ultraedge_refresh = gr.Button("Refresh DRS demonstration files")
                 with gr.Row():
@@ -1983,14 +2229,23 @@ def build_dashboard(
                     with gr.Column():
                         ultraedge_waveform = gr.Image(
                             value=ultraedge_initial[1],
-                            type="filepath",
+                            type="pil",
                             label="Audio waveform",
                         )
                         ultraedge_spikes = gr.Image(
                             value=ultraedge_initial[2],
-                            type="filepath",
+                            type="pil",
                             label="Spike detection",
                         )
+                with gr.Accordion(
+                    "Embedded audio fallback for private proxy sessions",
+                    open=False,
+                ):
+                    ultraedge_audio_fallback = gr.HTML(
+                        embedded_media_html(ultraedge_initial[0], "audio")
+                        if ultraedge_initial[0]
+                        else '<p class="media-note">Audio playback is unavailable.</p>'
+                    )
                 ultraedge_status = gr.Markdown(ultraedge_initial[4])
                 ultraedge_timing = gr.Markdown(ultraedge_initial[5])
                 ultraedge_results = gr.JSON(
@@ -1998,7 +2253,7 @@ def build_dashboard(
                     label="Recorded edge analysis (source JSON)",
                 )
 
-                hotspot_initial = _hotspot_view(root)
+                hotspot_initial = _hotspot_view(root, media_cache)
                 gr.Markdown("## Virtual Hot Spot — separate match demonstration")
                 gr.Markdown(
                     "RGB-based simulation using manual region selection and Gaussian "
@@ -2007,12 +2262,12 @@ def build_dashboard(
                 with gr.Row():
                     hotspot_original = gr.Image(
                         value=hotspot_initial[0],
-                        type="filepath",
-                        label="Original reference frame from separate match",
+                        type="pil",
+                        label="Original reference frame or combined-image fallback",
                     )
                     hotspot_highlighted = gr.Image(
                         value=hotspot_initial[1],
-                        type="filepath",
+                        type="pil",
                         label="RGB-highlighted simulation",
                     )
                 hotspot_status = gr.Markdown(hotspot_initial[3])
@@ -2023,7 +2278,17 @@ def build_dashboard(
                 )
 
                 def refresh_drs_views():
-                    return (*_ultraedge_view(root), *_hotspot_view(root))
+                    ultraedge = _ultraedge_view(root, media_cache)
+                    hotspot = _hotspot_view(root, media_cache)
+                    return (
+                        *ultraedge,
+                        (
+                            embedded_media_html(ultraedge[0], "audio")
+                            if ultraedge[0]
+                            else '<p class="media-note">Audio playback is unavailable.</p>'
+                        ),
+                        *hotspot,
+                    )
 
                 ultraedge_refresh.click(
                     refresh_drs_views,
@@ -2034,6 +2299,7 @@ def build_dashboard(
                         ultraedge_results,
                         ultraedge_status,
                         ultraedge_timing,
+                        ultraedge_audio_fallback,
                         hotspot_original,
                         hotspot_highlighted,
                         hotspot_results,
@@ -2221,10 +2487,24 @@ def build_dashboard(
     return app
 
 
-if __name__ == "__main__":
-    demo = build_dashboard()
-    demo.queue().launch(
+def launch_dashboard(
+    project_root: str | Path | None = None,
+    *,
+    server_name: str = "0.0.0.0",
+    server_port: int = 7860,
+    root_path: str | None = None,
+    prevent_thread_lock: bool = True,
+):
+    """Launch privately and allow Gradio to serve only staged display media."""
+    root = resolve_project_root(project_root)
+    dashboard = build_dashboard(root)
+    return dashboard.queue().launch(
         share=False,
+        server_name=server_name,
+        server_port=server_port,
+        root_path=root_path,
+        allowed_paths=MediaCache(root).allowed_paths,
+        prevent_thread_lock=prevent_thread_lock,
         theme=gr.themes.Soft(
             primary_hue="emerald",
             secondary_hue="cyan",
@@ -2232,3 +2512,7 @@ if __name__ == "__main__":
         ),
         css=NORMALIZE_CSS,
     )
+
+
+if __name__ == "__main__":
+    launch_dashboard(prevent_thread_lock=False)

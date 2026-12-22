@@ -103,3 +103,19 @@ real-world result is Transformer ADE **90.02 px** across five deliveries.
 The local workspace does not contain Bilal's Google Drive videos or the
 trained checkpoint files, so real Drive playback and checkpoint compatibility
 remain to be confirmed in Colab.
+
+## Colab media-serving repair
+
+- [x] Saad: stage images, audio, and videos in a dedicated local runtime cache;
+  pass only that cache directory through Gradio `allowed_paths`.
+- [x] Saad: return PIL images, validate PCM audio, transcode/verify H.264
+  yuv420p video, and provide inline player fallbacks for small media.
+- [x] Saad: use the combined Hot Spot image when no separate reference frame
+  exists; automatically load trajectory analytics and adjust its frame range.
+- [x] Saad: default to Transformer and refine the navy/emerald sports analytics
+  styling without changing the saved metrics or model calculations.
+- [x] Saad: test actual Gradio media responses, including HTTP status, content
+  type, body bytes, and denial of direct Drive-file access.
+- [x] Saad: regenerate `cricvision_src.zip` with the media cache and browser
+  playback fixes.
+- [ ] Saad: commit and push the media repair to `saad-dl`.

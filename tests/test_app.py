@@ -11,6 +11,7 @@ import cv2
 import gradio as gr
 import numpy as np
 import pandas as pd
+from PIL import Image
 
 from app import (
     EXPERIMENTAL_MODE,
@@ -18,6 +19,7 @@ from app import (
     _best_model,
     _eligible_upload_origin,
     _hotspot_view,
+    _preferred_delivery_frame,
     _process_experimental_upload,
     _project_snapshot,
     _run_video_processor,
@@ -26,8 +28,10 @@ from app import (
     _validate_tracking_config,
     _ultraedge_view,
     build_dashboard,
+    launch_dashboard,
     standardize_metrics,
 )
+from src.visualization.media import MediaCache
 
 
 class DashboardTests(unittest.TestCase):
@@ -61,6 +65,109 @@ class DashboardTests(unittest.TestCase):
                 [choice[0] for choice in video_mode["choices"]],
                 [REVIEWED_MODE, EXPERIMENTAL_MODE],
             )
+
+    def test_transformer_default_and_delivery_specific_analytics_range(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            delivery = root / "outputs" / "delivery_02"
+            models = root / "outputs" / "trained_models"
+            delivery.mkdir(parents=True)
+            models.mkdir(parents=True)
+            pd.DataFrame(
+                [
+                    {"frame": frame, "x": frame, "y": frame, "visible": 1}
+                    for frame in range(18)
+                ]
+            ).to_csv(delivery / "trajectory.csv", index=False)
+            (delivery / "metadata.json").write_text(
+                json.dumps({"width": 640, "height": 360, "total_frames": 18}),
+                encoding="utf-8",
+            )
+            (models / "transformer_best.pt").write_bytes(b"checkpoint")
+
+            dashboard = build_dashboard(root)
+            components = dashboard.config["components"]
+            transformer_dropdowns = [
+                component
+                for component in components
+                if component.get("props", {}).get("label") == "Prediction model"
+            ]
+            analytics_delivery = next(
+                component
+                for component in components
+                if component.get("props", {}).get("label") == "Delivery"
+            )
+            analytics_frame = next(
+                component
+                for component in components
+                if component.get("props", {}).get("label") == "Forecast origin frame"
+            )
+            self.assertTrue(transformer_dropdowns)
+            self.assertTrue(
+                all(component["props"]["value"] == "Transformer" for component in transformer_dropdowns)
+            )
+            self.assertEqual(analytics_frame["props"]["maximum"], 17)
+            self.assertEqual(analytics_frame["props"]["value"], 12)
+            self.assertEqual(_preferred_delivery_frame({"trajectory": delivery / "trajectory.csv"}), (17, 12))
+
+            self.assertTrue(
+                any(
+                    analytics_delivery["id"] in dependency["inputs"]
+                    and analytics_frame["id"] in dependency["outputs"]
+                    for dependency in dashboard.config["dependencies"]
+                )
+            )
+            self.assertTrue(
+                any(
+                    dependency["api_name"] == "load_selected_delivery_analytics"
+                    and analytics_frame["id"] in dependency["outputs"]
+                    for dependency in dashboard.config["dependencies"]
+                )
+            )
+
+    def test_dashboard_uses_pil_for_saved_image_components(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            graph_dir = root / "outputs" / "graphs"
+            graph_dir.mkdir(parents=True)
+            Image.new("RGB", (12, 8), (20, 200, 100)).save(
+                graph_dir / "transformer_training_loss.png"
+            )
+            dashboard = build_dashboard(root)
+            components = dashboard.config["components"]
+            gallery = next(
+                component
+                for component in components
+                if component.get("props", {}).get("label") == "Saved training loss graphs"
+            )
+            self.assertEqual(gallery["props"]["type"], "pil")
+            gallery_items = gallery["props"]["value"]
+            self.assertEqual(len(gallery_items), 1)
+            self.assertEqual(gallery_items[0]["caption"], "transformer_training_loss.png")
+            self.assertNotIn(
+                str(root),
+                gallery_items[0]["image"]["path"],
+            )
+            for component in components:
+                if component.get("type") == "image":
+                    self.assertEqual(component["props"]["type"], "pil")
+
+    def test_launch_allows_only_the_dedicated_media_cache_and_never_shares(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            project = Path(temporary_directory)
+            cache = MediaCache(project, project / "runtime-media")
+            mocked_dashboard = unittest.mock.Mock()
+            mocked_dashboard.queue.return_value = mocked_dashboard
+            with (
+                patch("app.build_dashboard", return_value=mocked_dashboard),
+                patch("app.MediaCache", return_value=cache),
+            ):
+                launch_dashboard(project, server_port=7861)
+
+            launch_arguments = mocked_dashboard.launch.call_args.kwargs
+            self.assertEqual(launch_arguments["allowed_paths"], [str(cache.root)])
+            self.assertNotIn(str(project), launch_arguments["allowed_paths"])
+            self.assertFalse(launch_arguments["share"])
 
     def test_dashboard_uses_saved_delivery_model_and_real_metrics(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -184,9 +291,14 @@ class DashboardTests(unittest.TestCase):
             root = Path(temporary_directory)
             folder = root / "outputs" / "ultraedge"
             folder.mkdir(parents=True)
-            (folder / "original_audio.wav").write_bytes(b"audio")
-            (folder / "audio_waveform.png").write_bytes(b"waveform")
-            (folder / "spike_detection.png").write_bytes(b"spikes")
+            with wave.open(str(folder / "original_audio.wav"), "wb") as audio_file:
+                audio_file.setnchannels(1)
+                audio_file.setsampwidth(2)
+                audio_file.setframerate(8000)
+                audio_file.writeframes(b"\x00\x00" * 800)
+            image = np.zeros((16, 16, 3), dtype=np.uint8)
+            self.assertTrue(cv2.imwrite(str(folder / "audio_waveform.png"), image))
+            self.assertTrue(cv2.imwrite(str(folder / "spike_detection.png"), image))
             (folder / "edge_results.json").write_text(
                 json.dumps(
                     {
@@ -206,8 +318,8 @@ class DashboardTests(unittest.TestCase):
             audio, waveform, spikes, result, status, timing = _ultraedge_view(root)
 
             self.assertTrue(Path(audio).is_file())
-            self.assertTrue(Path(waveform).is_file())
-            self.assertTrue(Path(spikes).is_file())
+            self.assertEqual(waveform.size, (16, 16))
+            self.assertEqual(spikes.size, (16, 16))
             self.assertEqual(result["audio_spike_frame"], 39)
             self.assertIn("Loaded edge_results.json", status)
             self.assertIn("0.110 sec", timing)
@@ -221,8 +333,9 @@ class DashboardTests(unittest.TestCase):
             folder.mkdir(parents=True)
             original = folder / "original_frame.png"
             highlighted = folder / "virtual_hotspot.png"
-            original.write_bytes(b"original")
-            highlighted.write_bytes(b"highlight")
+            image = np.zeros((16, 16, 3), dtype=np.uint8)
+            self.assertTrue(cv2.imwrite(str(original), image))
+            self.assertTrue(cv2.imwrite(str(highlighted), image))
             (folder / "hotspot_results.json").write_text(
                 json.dumps(
                     {
@@ -234,14 +347,34 @@ class DashboardTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            original_path, highlighted_path, result, status, summary = _hotspot_view(root)
+            original_image, highlighted_image, result, status, summary = _hotspot_view(root)
 
-            self.assertEqual(Path(original_path), original)
-            self.assertEqual(Path(highlighted_path), highlighted)
+            self.assertEqual(original_image.size, (16, 16))
+            self.assertEqual(highlighted_image.size, (16, 16))
             self.assertEqual(result["reference_frame"], 120)
             self.assertIn("separate match", status.lower())
             self.assertIn("RGB-based simulation", summary)
             self.assertIn("Gaussian highlighting", summary)
+
+    def test_hotspot_uses_combined_image_when_reference_is_missing(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            folder = root / "outputs" / "virtual_hotspot"
+            folder.mkdir(parents=True)
+            combined = folder / "virtual_hotspot.png"
+            self.assertTrue(
+                cv2.imwrite(str(combined), np.full((12, 14, 3), 80, dtype=np.uint8))
+            )
+            (folder / "hotspot_results.json").write_text(
+                json.dumps({"estimated_region": [1, 2, 3, 4]}),
+                encoding="utf-8",
+            )
+
+            original, highlighted, _, status, _ = _hotspot_view(root)
+
+            self.assertEqual(original.size, (14, 12))
+            self.assertEqual(highlighted.size, (14, 12))
+            self.assertIn("combined virtual_hotspot.png", status)
 
     def test_semi_automatic_config_matches_documented_tracking_json_contract(self):
         config = _validate_tracking_config(
