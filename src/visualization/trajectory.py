@@ -294,6 +294,10 @@ def _parse_point(value: Any) -> tuple[float, float] | None:
             ("bounce_x", "bounce_y"),
         ):
             if x_key in value and y_key in value:
+                if value[x_key] is None and value[y_key] is None:
+                    return None
+                if value[x_key] is None or value[y_key] is None:
+                    raise ValueError("bounce point coordinates must be provided together")
                 point = np.asarray([value[x_key], value[y_key]], dtype=np.float64)
                 if np.isfinite(point).all():
                     return float(point[0]), float(point[1])

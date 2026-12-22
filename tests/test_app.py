@@ -13,11 +13,17 @@ import numpy as np
 import pandas as pd
 
 from app import (
+    EXPERIMENTAL_MODE,
+    REVIEWED_MODE,
     _best_model,
+    _eligible_upload_origin,
     _hotspot_view,
+    _process_experimental_upload,
     _project_snapshot,
     _run_video_processor,
     _selected_forecast,
+    _tracking_quality,
+    _validate_tracking_config,
     _ultraedge_view,
     build_dashboard,
     standardize_metrics,
@@ -44,6 +50,16 @@ class DashboardTests(unittest.TestCase):
                     "Trajectory Analytics",
                     "DRS Simulation",
                 ],
+            )
+            video_mode = next(
+                component["props"]
+                for component in dashboard.config["components"]
+                if component.get("props", {}).get("label") == "Analysis mode"
+            )
+            self.assertEqual(video_mode["value"], REVIEWED_MODE)
+            self.assertEqual(
+                [choice[0] for choice in video_mode["choices"]],
+                [REVIEWED_MODE, EXPERIMENTAL_MODE],
             )
 
     def test_dashboard_uses_saved_delivery_model_and_real_metrics(self):
@@ -227,52 +243,216 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("RGB-based simulation", summary)
             self.assertIn("Gaussian highlighting", summary)
 
-    def test_optional_cv_processor_receives_initial_point_when_supported(self):
-        captured = {}
+    def test_semi_automatic_config_matches_documented_tracking_json_contract(self):
+        config = _validate_tracking_config(
+            '{"color":"red","anchors":{"2":[420,65],"3":[395,105]}}'
+        )
+        self.assertEqual(
+            config,
+            {
+                "color": "red",
+                "anchors": {"2": [420.0, 65.0], "3": [395.0, 105.0]},
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "consecutive"):
+            _validate_tracking_config('{"anchors":{"2":[10,20],"4":[30,40]}}')
 
-        def processor(video_path, output_dir, delivery_id=1, initial_point=None):
+    def test_cv_processor_receives_tracking_json_and_documented_signature(self):
+        captured = {}
+        config = _validate_tracking_config(
+            '{"anchors":{"2":[10,20],"3":[12,24]}}'
+        )
+
+        def processor(video_path, output_dir, delivery_id=1):
             captured.update(
                 video_path=video_path,
                 output_dir=output_dir,
                 delivery_id=delivery_id,
-                initial_point=initial_point,
             )
             return {"trajectory_csv": "trajectory.csv"}
 
-        result = _run_video_processor(
-            processor,
-            "match.mp4",
-            "outputs",
-            delivery_id=3,
-            initial_point=(120.5, 80.0),
-        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_dir = Path(temporary_directory)
+            result = _run_video_processor(
+                processor,
+                "match.mp4",
+                output_dir,
+                delivery_id=3,
+                tracking_config=config,
+            )
 
-        self.assertEqual(result["trajectory_csv"], "trajectory.csv")
-        self.assertEqual(captured["initial_point"], (120.5, 80.0))
-        self.assertEqual(captured["delivery_id"], 3)
+            self.assertEqual(result["trajectory_csv"], "trajectory.csv")
+            self.assertEqual(captured["video_path"], "match.mp4")
+            self.assertEqual(captured["output_dir"], str(output_dir))
+            self.assertEqual(captured["delivery_id"], 3)
+            self.assertEqual(
+                json.loads((output_dir / "tracking.json").read_text(encoding="utf-8")),
+                config,
+            )
 
-    def test_cv_processor_expected_signature_needs_no_optional_arguments(self):
-        captured = {}
+    def test_delivery_02_coverage_and_forecast_window_from_handoff(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            trajectory_path = root / "trajectory.csv"
+            metadata_path = root / "metadata.json"
+            missing = {4, 8, 9, 13, 14, 17}
+            pd.DataFrame(
+                [
+                    {
+                        "frame": frame,
+                        "x": None if frame in missing else 100 + frame,
+                        "y": None if frame in missing else 200 + frame,
+                        "visible": int(frame not in missing),
+                    }
+                    for frame in range(18)
+                ]
+            ).to_csv(trajectory_path, index=False)
+            metadata_path.write_text(
+                json.dumps(
+                    {
+                        "fps": 30,
+                        "width": 640,
+                        "height": 360,
+                        "total_frames": 18,
+                        "visible_frames": 12,
+                    }
+                ),
+                encoding="utf-8",
+            )
 
-        def processor(video_path, output_dir, delivery_id=1):
-            captured.update(video_path=video_path, output_dir=output_dir, delivery_id=delivery_id)
-            return {"trajectory_csv": "trajectory.csv"}
+            quality = _tracking_quality(trajectory_path, metadata_path)
 
-        _run_video_processor(
-            processor,
-            "delivery.mp4",
-            "outputs",
-            delivery_id=2,
-        )
+            self.assertAlmostEqual(quality["coverage"], 12 / 18)
+            self.assertEqual(quality["detected_frames"], [f for f in range(18) if f not in missing])
+            self.assertEqual(quality["missing_frames"], [4, 8, 9, 13, 14, 17])
+            self.assertEqual(_eligible_upload_origin(quality), 12)
 
-        self.assertEqual(
-            captured,
-            {
-                "video_path": "delivery.mp4",
-                "output_dir": "outputs",
-                "delivery_id": 2,
-            },
-        )
+    def test_experimental_upload_suppresses_prediction_at_2151_percent_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            upload = root / "match.mp4"
+            upload.write_bytes(b"video")
+
+            def processor(video_path, output_dir, delivery_id=1):
+                output = Path(output_dir)
+                missing = set(range(20, 93))
+                pd.DataFrame(
+                    [
+                        {
+                            "frame": frame,
+                            "x": None if frame in missing else frame,
+                            "y": None if frame in missing else frame,
+                            "visible": int(frame not in missing),
+                        }
+                        for frame in range(93)
+                    ]
+                ).to_csv(output / "trajectory.csv", index=False)
+                (output / "metadata.json").write_text(
+                    json.dumps({"total_frames": 93, "visible_frames": 20}),
+                    encoding="utf-8",
+                )
+                return {
+                    "trajectory_csv": "trajectory.csv",
+                    "metadata_json": "metadata.json",
+                    "annotated_video": None,
+                }
+
+            with patch("app.visualize_delivery") as visualizer:
+                result = _process_experimental_upload(
+                    root,
+                    upload,
+                    processor,
+                    {},
+                    "Baseline",
+                    1,
+                )
+
+            visualizer.assert_not_called()
+            self.assertAlmostEqual(result["coverage"], 20 / 93 * 100)
+            self.assertIn("21.51%", result["status"])
+            self.assertIn("Prediction suppressed", result["prediction_message"])
+            self.assertIn(
+                "outputs/experimental_uploads",
+                Path(result["source_video"]).as_posix(),
+            )
+            self.assertFalse((root / "outputs" / "delivery_01").exists())
+
+    def test_experimental_delivery_02_runs_only_with_eligible_masked_window(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            upload = root / "delivery_02.mp4"
+            upload.write_bytes(b"video")
+            missing = {4, 8, 9, 13, 14, 17}
+
+            def processor(video_path, output_dir, delivery_id=1):
+                output = Path(output_dir)
+                pd.DataFrame(
+                    [
+                        {
+                            "frame": frame,
+                            "x": None if frame in missing else 100 + frame,
+                            "y": None if frame in missing else 200 + frame,
+                            "visible": int(frame not in missing),
+                        }
+                        for frame in range(18)
+                    ]
+                ).to_csv(output / "trajectory.csv", index=False)
+                (output / "metadata.json").write_text(
+                    json.dumps(
+                        {
+                            "total_frames": 18,
+                            "visible_frames": 12,
+                            "tracking_method": "semi_automatic",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return {
+                    "trajectory_csv": "trajectory.csv",
+                    "metadata_json": "metadata.json",
+                    "bounce_results": {
+                        "bounce_frame": 9,
+                        "x": None,
+                        "y": None,
+                    },
+                }
+
+            def fake_visualize_delivery(**kwargs):
+                self.assertEqual(kwargs["origin_frame"], 12)
+                self.assertTrue(
+                    kwargs["trajectory"].is_relative_to(
+                        root / "outputs" / "experimental_uploads"
+                    )
+                )
+                return {
+                    "annotated_video": kwargs["output_dir"] / "annotated.mp4",
+                    "origin_frame": 12,
+                    "prediction_records": {
+                        12: {"Baseline": {"prediction_error_px": 3.25}}
+                    },
+                    "bounce_point": None,
+                    "bounce_frame": None,
+                }
+
+            with patch("app.visualize_delivery", side_effect=fake_visualize_delivery) as visualizer:
+                result = _process_experimental_upload(
+                    root,
+                    upload,
+                    processor,
+                    {},
+                    "Baseline",
+                    1,
+                )
+
+            visualizer.assert_called_once()
+            self.assertAlmostEqual(result["coverage"], 12 / 18 * 100)
+            self.assertIn("Detected frames (12)", result["tracking_details"])
+            self.assertIn("Missing frames (6):** 4, 8, 9, 13, 14, 17", result["tracking_details"])
+            self.assertIn("3.25 px", result["prediction_message"])
+            self.assertIn(
+                "experimental_uploads",
+                Path(result["source_video"]).parts,
+            )
 
     def test_selected_forecast_returns_the_loaded_model_instance(self):
         model = object()
@@ -299,31 +479,6 @@ class DashboardTests(unittest.TestCase):
 
         self.assertIs(selected["model"], model)
         self.assertEqual(selected["forecast"], forecasts[7]["RNN"])
-
-    def test_optional_initializer_state_is_forwarded_to_cv_processor(self):
-        captured = {}
-
-        def processor(video_path, output_dir, delivery_id=1, tracking_init=None):
-            captured["tracking_init"] = tracking_init
-            return {"ok": True}
-
-        def initializer(video_path, initial_point):
-            return {"video": video_path, "point": initial_point}
-
-        _run_video_processor(
-            processor,
-            "match.mp4",
-            "outputs",
-            delivery_id=1,
-            initial_point=(10.0, 20.0),
-            initializer=initializer,
-        )
-
-        self.assertEqual(
-            captured["tracking_init"],
-            {"video": "match.mp4", "point": (10.0, 20.0)},
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

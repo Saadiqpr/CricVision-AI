@@ -1,10 +1,10 @@
 # Complete environment; install PyTorch/torchvision builds appropriate to the
 # target runtime before installing this list for GPU work.
-numpy
+numpy>=1.24
 pandas
-opencv-python
-scipy
-matplotlib
+opencv-python>=4.8
+scipy>=1.10
+matplotlib>=3.7
 scikit-learn
 torch
 torchvision

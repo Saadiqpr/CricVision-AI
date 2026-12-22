@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import inspect
 import json
 import os
 import re
@@ -72,6 +71,11 @@ METRIC_ALIASES = {
     },
 }
 EMPTY_METRICS = pd.DataFrame(columns=("model", *METRICS))
+REVIEWED_DELIVERY_IDS = frozenset(range(1, 6))
+REVIEWED_MODE = "Reviewed Delivery Mode (Default)"
+EXPERIMENTAL_MODE = "Experimental Video Upload"
+MIN_EXPERIMENTAL_COVERAGE = 0.5
+MIN_VISIBLE_INPUT_FRAMES = 5
 NORMALIZE_CSS = """
 :root {
   color-scheme: dark;
@@ -478,98 +482,376 @@ def _find_process_video() -> Callable[..., Any] | None:
     return None
 
 
-def _find_tracking_initializer() -> Callable[..., Any] | None:
-    """Find Bilal's optional semi-automatic tracker initialization hook."""
-    for module_name in (
-        "src.computer_vision",
-        "src.computer_vision.pipeline",
-        "src.computer_vision.tracking",
-    ):
-        try:
-            module = importlib.import_module(module_name)
-        except ModuleNotFoundError as error:
-            if error.name == module_name:
-                continue
-            raise
-        for name in ("initialize_tracking", "initialize_tracker"):
-            initializer = getattr(module, name, None)
-            if callable(initializer):
-                return initializer
-    return None
-
-
 def _run_video_processor(
     processor: Callable[..., Any],
     video_path: str | Path,
     output_dir: str | Path,
     *,
     delivery_id: int,
-    initial_point: tuple[float, float] | None = None,
-    initializer: Callable[..., Any] | None = None,
+    tracking_config: dict[str, Any] | None = None,
 ) -> Any:
-    """Invoke an optional CV processor, passing a point only when supported."""
-    parameters = inspect.signature(processor).parameters
-    accepts_kwargs = any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-    arguments: dict[str, Any] = {"delivery_id": delivery_id}
-    if initial_point is not None:
-        direct_parameter = next(
-            (name for name in ("initial_point", "tracking_point") if name in parameters),
-            None,
-        )
-        if direct_parameter is not None:
-            arguments[direct_parameter] = initial_point
-        elif accepts_kwargs:
-            arguments["initial_point"] = initial_point
-        else:
-            initializer = initializer or _find_tracking_initializer()
-            if initializer is None:
-                raise ValueError(
-                    "This CV pipeline does not support an initial ball point or "
-                    "provide an optional tracking initializer."
-                )
-            initializer_parameters = inspect.signature(initializer).parameters
-            initializer_kwargs: dict[str, Any] = {}
-            if "video_path" in initializer_parameters:
-                initializer_kwargs["video_path"] = str(video_path)
-            if "initial_point" in initializer_parameters:
-                initializer_kwargs["initial_point"] = initial_point
-            elif "point" in initializer_parameters:
-                initializer_kwargs["point"] = initial_point
-            if initializer_kwargs:
-                initialized = initializer(**initializer_kwargs)
-            else:
-                initialized = initializer(str(video_path), initial_point)
-            if initialized is None:
-                raise ValueError("The tracking initializer returned no initialization data.")
-            state_parameter = next(
-                (
-                    name
-                    for name in (
-                        "tracking_initialization",
-                        "tracking_init",
-                        "initial_state",
-                        "tracker",
-                    )
-                    if name in parameters
-                ),
-                None,
-            )
-            if state_parameter is None and accepts_kwargs:
-                state_parameter = "tracking_initialization"
-            if state_parameter is None:
-                raise ValueError(
-                    "The CV processor exposes a tracker initializer but does not "
-                    "accept its initialization result."
-                )
-            arguments[state_parameter] = initialized
+    """Run the CV API with its documented per-upload tracking settings file."""
+    output_dir = Path(output_dir)
+    if tracking_config is not None:
+        settings_path = output_dir / "tracking.json"
+        with settings_path.open("x", encoding="utf-8") as settings_file:
+            json.dump(tracking_config, settings_file, indent=2)
     return processor(
         str(video_path),
         str(output_dir),
-        **arguments,
+        delivery_id=delivery_id,
     )
+
+
+def _validate_tracking_config(raw_config: str | None) -> dict[str, Any]:
+    """Validate semi-automatic settings against Bilal's tracking.json contract."""
+    if not raw_config or not raw_config.strip():
+        raise ValueError("Enter tracking.json settings with two consecutive anchors.")
+    try:
+        config = json.loads(raw_config)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Tracking settings are not valid JSON: {error}") from error
+    if not isinstance(config, dict):
+        raise ValueError("Tracking settings must be a JSON object.")
+    unknown = set(config).difference({"color", "anchors", "bounce_frame"})
+    if unknown:
+        raise ValueError(f"Unsupported tracking settings: {sorted(unknown)}")
+    color = config.get("color", "auto")
+    if color not in {"auto", "red", "yellow"}:
+        raise ValueError("Tracking color must be auto, red, or yellow.")
+    raw_anchors = config.get("anchors")
+    if not isinstance(raw_anchors, dict) or not raw_anchors:
+        raise ValueError("Semi-automatic tracking requires an anchors object.")
+    anchors: dict[str, list[float] | None] = {}
+    for raw_frame, raw_point in raw_anchors.items():
+        try:
+            frame = int(raw_frame)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Invalid anchor frame: {raw_frame!r}") from error
+        if frame < 0:
+            raise ValueError("Anchor frame numbers must be non-negative.")
+        if raw_point is None:
+            anchors[str(frame)] = None
+            continue
+        if (
+            not isinstance(raw_point, (list, tuple))
+            or len(raw_point) != 2
+            or any(isinstance(value, bool) for value in raw_point)
+        ):
+            raise ValueError(f"Anchor {frame} must be [x, y] or null.")
+        point = np.asarray(raw_point, dtype=np.float64)
+        if not np.isfinite(point).all() or (point < 0).any():
+            raise ValueError(f"Anchor {frame} coordinates must be finite and non-negative.")
+        anchors[str(frame)] = [float(point[0]), float(point[1])]
+    anchor_frames = {int(frame) for frame, point in anchors.items() if point is not None}
+    if not any(frame + 1 in anchor_frames for frame in anchor_frames):
+        raise ValueError("Provide ball positions on two consecutive clear frames.")
+    result: dict[str, Any] = {"color": color, "anchors": anchors}
+    if "bounce_frame" in config:
+        bounce_frame = config["bounce_frame"]
+        if bounce_frame is not None and (
+            isinstance(bounce_frame, bool)
+            or not isinstance(bounce_frame, int)
+            or bounce_frame < 0
+        ):
+            raise ValueError("bounce_frame must be a non-negative integer or null.")
+        result["bounce_frame"] = bounce_frame
+    return result
+
+
+def _tracking_quality(
+    trajectory_path: Path,
+    metadata_path: Path | None,
+) -> dict[str, Any]:
+    """Calculate upload coverage and frame lists from the returned trajectory CSV."""
+    try:
+        data = pd.read_csv(trajectory_path)
+    except (OSError, UnicodeError, pd.errors.ParserError, ValueError) as error:
+        raise ValueError(f"Could not read tracking CSV: {error}") from error
+    if data.empty or not {"frame", "visible"}.issubset(data.columns):
+        raise ValueError("Tracking CSV must contain frame and visible columns.")
+    frames = pd.to_numeric(data["frame"], errors="coerce")
+    visibility = pd.to_numeric(data["visible"], errors="coerce")
+    if (
+        frames.isna().any()
+        or not np.isfinite(frames).all()
+        or (frames < 0).any()
+        or not np.equal(frames, np.floor(frames)).all()
+        or visibility.isna().any()
+        or not visibility.isin((0, 1)).all()
+    ):
+        raise ValueError("Tracking CSV has invalid frame numbers or visibility flags.")
+    data = pd.DataFrame(
+        {"frame": frames.astype(int), "visible": visibility.astype(int)}
+    )
+    if data["frame"].duplicated().any():
+        raise ValueError("Tracking CSV has duplicate frame numbers.")
+
+    metadata: dict[str, Any] = {}
+    warnings_list: list[str] = []
+    if metadata_path is not None and metadata_path.is_file():
+        metadata, metadata_error = _read_result_json(metadata_path)
+        if metadata_error:
+            warnings_list.append(metadata_error)
+            metadata = {}
+    else:
+        warnings_list.append("Metadata JSON is unavailable; frame counts come from the CSV.")
+    frame_total_value = metadata.get("total_frames")
+    try:
+        total_frames = (
+            int(frame_total_value)
+            if frame_total_value is not None
+            else int(data["frame"].max()) + 1
+        )
+    except (TypeError, ValueError) as error:
+        raise ValueError("Metadata total_frames must be a positive integer.") from error
+    if total_frames < 1 or (data["frame"] >= total_frames).any():
+        raise ValueError("Tracking CSV frame numbers do not match metadata total_frames.")
+
+    visibility_by_frame = {
+        int(row.frame): bool(row.visible)
+        for row in data.itertuples(index=False)
+    }
+    detected_frames = [
+        frame
+        for frame in range(total_frames)
+        if visibility_by_frame.get(frame, False)
+    ]
+    missing_frames = [
+        frame
+        for frame in range(total_frames)
+        if not visibility_by_frame.get(frame, False)
+    ]
+    reported_visible = metadata.get("visible_frames")
+    if reported_visible is not None:
+        try:
+            if int(reported_visible) != len(detected_frames):
+                warnings_list.append(
+                    "metadata visible_frames disagrees with the trajectory CSV."
+                )
+        except (TypeError, ValueError):
+            warnings_list.append("metadata visible_frames is not a valid integer.")
+    metadata_warnings = metadata.get("warnings", [])
+    if isinstance(metadata_warnings, str):
+        metadata_warnings = [metadata_warnings]
+    if isinstance(metadata_warnings, list):
+        warnings_list.extend(str(value) for value in metadata_warnings)
+    return {
+        "total_frames": total_frames,
+        "detected_frames": detected_frames,
+        "missing_frames": missing_frames,
+        "visible_count": len(detected_frames),
+        "coverage": len(detected_frames) / total_frames,
+        "tracking_method": metadata.get("tracking_method", "Unavailable"),
+        "observation_source": metadata.get("observation_source", "Unavailable"),
+        "warnings": warnings_list,
+        "visibility_by_frame": visibility_by_frame,
+    }
+
+
+def _eligible_upload_origin(quality: dict[str, Any]) -> int | None:
+    """Select a complete forecast origin with at least half the input frames visible."""
+    visible = quality["visibility_by_frame"]
+    total_frames = quality["total_frames"]
+    candidates: list[tuple[int, int]] = []
+    for origin in range(9, total_frames - 5):
+        input_frames = range(origin - 9, origin + 1)
+        future_frames = range(origin + 1, origin + 6)
+        if any(frame not in visible for frame in (*input_frames, *future_frames)):
+            continue
+        visible_inputs = sum(visible[frame] for frame in input_frames)
+        if visible_inputs < MIN_VISIBLE_INPUT_FRAMES:
+            continue
+        if not any(visible[frame] for frame in future_frames):
+            continue
+        candidates.append((visible_inputs, origin))
+    return max(candidates)[1] if candidates else None
+
+
+def _bounce_results_with_coordinates(
+    value: Any,
+    output_dir: Path,
+    delivery_id: int,
+) -> Any:
+    """Ignore empty estimated-bounce sidecars while retaining visible estimates."""
+    bounce_results = _resolve_result_path(value, output_dir)
+    if bounce_results is None and isinstance(value, dict):
+        bounce_results = value
+    if bounce_results is None:
+        return None
+    point, _ = load_bounce_event(
+        bounce_results,
+        delivery_id,
+        require_point=False,
+    )
+    return bounce_results if point is not None else None
+
+
+def _format_tracking_quality(quality: dict[str, Any], output_dir: Path) -> str:
+    detected = ", ".join(map(str, quality["detected_frames"])) or "none"
+    missing = ", ".join(map(str, quality["missing_frames"])) or "none"
+    warnings_text = (
+        "\n".join(f"- {warning}" for warning in quality["warnings"])
+        if quality["warnings"]
+        else "None"
+    )
+    return (
+        f"**Tracking method:** {quality['tracking_method']}  \n"
+        f"**Observation source:** {quality['observation_source']}  \n"
+        f"**Detected frames ({quality['visible_count']}):** {detected}  \n"
+        f"**Missing frames ({len(quality['missing_frames'])}):** {missing}  \n"
+        f"**Pipeline warnings:**  \n{warnings_text}  \n"
+        f"**Experimental output folder:** `{output_dir}`"
+    )
+
+
+def _process_experimental_upload(
+    project_root: Path,
+    upload_path: str | Path,
+    processor: Callable[..., Any],
+    models: dict[str, Path],
+    model_name: str,
+    slow_motion_factor: float,
+    tracking_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run one isolated upload, report track quality, and gate weak predictions."""
+    upload = Path(upload_path)
+    if not upload.is_file():
+        raise FileNotFoundError(f"Uploaded file not found: {upload}")
+    if model_name != "Baseline" and model_name not in models:
+        raise FileNotFoundError("No selected trained checkpoint is available.")
+
+    output_dir = (
+        project_root
+        / "outputs"
+        / "experimental_uploads"
+        / uuid.uuid4().hex
+    )
+    output_dir.mkdir(parents=True, exist_ok=False)
+    source_video = output_dir / f"input{upload.suffix.lower() or '.mp4'}"
+    shutil.copy2(upload, source_video)
+    processing_result = _run_video_processor(
+        processor,
+        source_video,
+        output_dir,
+        delivery_id=1,
+        tracking_config=tracking_config,
+    )
+    if not isinstance(processing_result, dict):
+        raise ValueError("process_video() must return a dictionary of output paths.")
+
+    trajectory_path = _resolve_result_path(
+        processing_result.get("trajectory_csv"),
+        output_dir,
+    )
+    metadata_path = _resolve_result_path(
+        processing_result.get("metadata_json"),
+        output_dir,
+    )
+    cv_preview = _resolve_result_path(
+        processing_result.get("annotated_video"),
+        output_dir,
+    )
+    result: dict[str, Any] = {
+        "status": "Experimental video processing completed.",
+        "source_video": str(source_video),
+        "annotated_video": str(cv_preview) if cv_preview else None,
+        "download_file": str(cv_preview) if cv_preview else None,
+        "bounce_message": "**Estimated bounce:** unavailable.",
+        "prediction_message": "**Prediction suppressed:** trajectory CSV was not returned.",
+        "coverage": None,
+        "tracking_details": (
+            f"Tracking coverage unavailable because no trajectory CSV was returned.  \n"
+            f"**Experimental output folder:** `{output_dir}`"
+        ),
+    }
+    if trajectory_path is None:
+        return result
+
+    quality = _tracking_quality(trajectory_path, metadata_path)
+    result["coverage"] = quality["coverage"] * 100.0
+    result["tracking_details"] = _format_tracking_quality(quality, output_dir)
+    if quality["coverage"] < MIN_EXPERIMENTAL_COVERAGE:
+        result.update(
+            status=(
+                f"**Insufficient tracking:** coverage is {quality['coverage']:.2%}; "
+                "at least 50% is required. Prediction was not run."
+            ),
+            prediction_message=(
+                "**Prediction suppressed:** experimental tracking is below the "
+                "minimum coverage threshold."
+            ),
+        )
+        return result
+
+    origin_frame = _eligible_upload_origin(quality)
+    if origin_frame is None:
+        result.update(
+            status=(
+                "Tracking coverage passed the global threshold, but no complete "
+                "10-input/5-output window has at least five visible inputs and a "
+                "visible comparison target."
+            ),
+            prediction_message=(
+                "**Prediction suppressed:** no eligible input window is available."
+            ),
+        )
+        return result
+
+    predictor = (
+        "baseline"
+        if model_name == "Baseline"
+        else _load_model_once(str(models[model_name].resolve()))
+    )
+    predictors: dict[str, Any] = {model_name: predictor}
+    if model_name != "Baseline":
+        predictors["Baseline"] = "baseline"
+    bounce_results = _bounce_results_with_coordinates(
+        processing_result.get("bounce_results"),
+        output_dir,
+        delivery_id=1,
+    )
+    artifacts = visualize_delivery(
+        video_path=source_video,
+        trajectory=trajectory_path,
+        predictors=predictors,
+        output_dir=output_dir / "prediction_visualizations",
+        delivery_id=1,
+        model_name=model_name,
+        origin_frame=origin_frame,
+        bounce_results=bounce_results,
+        slow_motion_factor=float(slow_motion_factor),
+    )
+    forecast = artifacts["prediction_records"][artifacts["origin_frame"]][model_name]
+    point = artifacts.get("bounce_point")
+    if point is not None and artifacts.get("bounce_frame") is not None:
+        bounce_message = (
+            f"**Estimated bounce:** ({point[0]:.1f}, {point[1]:.1f}) px at frame "
+            f"{artifacts['bounce_frame']}."
+        )
+    elif point is not None:
+        bounce_message = (
+            f"**Estimated bounce:** ({point[0]:.1f}, {point[1]:.1f}) px; event "
+            "frame unavailable, so its marker is suppressed."
+        )
+    else:
+        bounce_message = "**Estimated bounce:** unavailable."
+    prediction_message = (
+        f"**Prediction ADE:** {forecast['prediction_error_px']:.2f} px."
+        if forecast["prediction_error_px"] is not None
+        else "**Prediction ADE:** unavailable (no visible future targets)."
+    )
+    result.update(
+        status=(
+            f"Experimental prediction complete — {model_name}, origin frame "
+            f"{artifacts['origin_frame']}. Reviewed deliveries were not modified."
+        ),
+        annotated_video=str(artifacts["annotated_video"]),
+        download_file=str(artifacts["annotated_video"]),
+        bounce_message=bounce_message,
+        prediction_message=prediction_message,
+    )
+    return result
 
 
 def _resolve_result_path(value: Any, output_dir: Path) -> Path | None:
@@ -1081,11 +1363,21 @@ def build_dashboard(
     snapshot = _project_snapshot(root)
     deliveries = snapshot["deliveries"]
     models = snapshot["models"]
+    reviewed_deliveries = {
+        delivery_id: record
+        for delivery_id, record in deliveries.items()
+        if delivery_id in REVIEWED_DELIVERY_IDS
+    }
     delivery_choices = [
         (f"Delivery {delivery_id:02d}", f"delivery_{delivery_id:02d}")
         for delivery_id in deliveries
     ]
+    reviewed_delivery_choices = [
+        (f"Delivery {delivery_id:02d}", f"delivery_{delivery_id:02d}")
+        for delivery_id in reviewed_deliveries
+    ]
     model_choices = list(models)
+    video_model_choices = [*model_choices, "Baseline"]
 
     real_source = snapshot["real_comparison"]
     if real_source.empty or not real_source["ADE"].notna().any():
@@ -1106,7 +1398,11 @@ def build_dashboard(
         else real_source
     )
     initial_delivery = delivery_choices[0][1] if delivery_choices else None
+    initial_reviewed_delivery = (
+        reviewed_delivery_choices[0][1] if reviewed_delivery_choices else None
+    )
     initial_model = model_choices[0] if model_choices else None
+    initial_video_model = initial_model or ("Baseline" if reviewed_delivery_choices else None)
     loss_gallery = [
         (str(path), path.name)
         for path in snapshot["loss_images"]
@@ -1168,40 +1464,45 @@ def build_dashboard(
 
             with gr.Tab("Video Analysis"):
                 gr.Markdown(
-                    "Choose a processed delivery or upload a new clip. Upload analysis "
-                    "uses Bilal's `process_video()` integration when available."
+                    "Reviewed deliveries are the default and remain unchanged. New "
+                    "uploads run in an isolated experimental folder."
+                )
+                analysis_mode = gr.Radio(
+                    choices=[REVIEWED_MODE, EXPERIMENTAL_MODE],
+                    value=REVIEWED_MODE,
+                    label="Analysis mode",
                 )
                 with gr.Row():
-                    delivery_input = gr.Dropdown(
-                        choices=delivery_choices,
-                        value=initial_delivery,
-                        label="Existing delivery",
+                    reviewed_delivery = gr.Dropdown(
+                        choices=reviewed_delivery_choices,
+                        value=initial_reviewed_delivery,
+                        label="Reviewed delivery",
                         allow_custom_value=False,
                     )
                     upload_input = gr.Video(
                         sources=["upload"],
-                        label="Upload new cricket video (optional)",
+                        label="Experimental video upload",
+                        visible=False,
                     )
-                with gr.Row():
-                    initial_ball_x = gr.Number(
-                        value=None,
-                        label="Initial ball X in uploaded video (optional)",
-                        precision=2,
-                    )
-                    initial_ball_y = gr.Number(
-                        value=None,
-                        label="Initial ball Y in uploaded video (optional)",
-                        precision=2,
-                    )
-                gr.Markdown(
-                    "For optional semi-automatic tracking, enter both pixel coordinates "
-                    "from the uploaded video's first frame. This is passed only when "
-                    "Bilal's available CV pipeline supports it."
+                tracking_mode = gr.Radio(
+                    choices=["Automatic tracking", "Semi-automatic anchors"],
+                    value="Automatic tracking",
+                    label="Experimental tracking initialization",
+                    visible=False,
+                )
+                tracking_config = gr.Textbox(
+                    value="",
+                    lines=5,
+                    label="Semi-automatic tracking.json settings",
+                    placeholder=(
+                        '{"color":"red","anchors":{"2":[420,65],"3":[395,105]}}'
+                    ),
+                    visible=False,
                 )
                 with gr.Row():
                     video_model = gr.Dropdown(
-                        choices=model_choices,
-                        value=initial_model,
+                        choices=video_model_choices,
+                        value=initial_video_model,
                         label="Prediction model",
                         allow_custom_value=False,
                     )
@@ -1221,192 +1522,219 @@ def build_dashboard(
                     download_file = gr.File(label="Download processed video")
                     bounce_output = gr.Markdown()
                     error_output = gr.Markdown()
+                with gr.Row():
+                    tracking_coverage = gr.Number(
+                        label="Experimental tracking coverage (%)",
+                        interactive=False,
+                    )
+                    tracking_details = gr.Markdown()
+
+                def set_analysis_mode(mode: str, tracking_choice: str):
+                    experimental = mode == EXPERIMENTAL_MODE
+                    return (
+                        gr.update(visible=not experimental),
+                        gr.update(visible=experimental),
+                        gr.update(visible=experimental),
+                        gr.update(
+                            visible=(
+                                experimental
+                                and tracking_choice == "Semi-automatic anchors"
+                            )
+                        ),
+                    )
+
+                analysis_mode.change(
+                    set_analysis_mode,
+                    inputs=[analysis_mode, tracking_mode],
+                    outputs=[
+                        reviewed_delivery,
+                        upload_input,
+                        tracking_mode,
+                        tracking_config,
+                    ],
+                )
+                tracking_mode.change(
+                    lambda mode: gr.update(visible=mode == "Semi-automatic anchors"),
+                    inputs=[tracking_mode],
+                    outputs=[tracking_config],
+                )
 
                 def analyze_delivery(
+                    mode: str,
                     delivery_choice: str | None,
                     upload_path: str | None,
                     model_name: str | None,
                     slow_factor: float,
-                    initial_x: float | None,
-                    initial_y: float | None,
+                    tracking_choice: str,
+                    tracking_settings: str | None,
                 ):
                     source_video: Path | None = None
-                    trajectory_path: Path | None = None
-                    bounce_results: Any = None
-                    delivery_id: int | None = None
-                    output_dir: Path
                     try:
-                        if model_name not in models:
+                        if model_name != "Baseline" and model_name not in models:
                             raise FileNotFoundError(
                                 "No selected trained checkpoint is available."
                             )
-                        if upload_path:
-                            upload = Path(upload_path)
-                            if not upload.is_file():
-                                raise FileNotFoundError(f"Uploaded file not found: {upload}")
+                        if mode == EXPERIMENTAL_MODE:
+                            if not upload_path:
+                                raise FileNotFoundError("Upload a video for experimental analysis.")
                             video_processor = processor or _find_process_video()
                             if video_processor is None:
                                 return (
-                                    "Automatic upload processing is pending Bilal's "
-                                    "`process_video()` integration.",
-                                    str(upload),
+                                    "**Experimental processing unavailable:** Bilal's "
+                                    "`process_video()` integration could not be imported.",
+                                    str(upload_path),
                                     None,
                                     None,
-                                    "Bounce coordinates unavailable until processing completes.",
-                                    "Prediction error unavailable.",
+                                    "**Estimated bounce:** unavailable.",
+                                    "**Prediction suppressed:** tracking did not run.",
+                                    None,
+                                    "No experimental output was created.",
                                 )
-                            delivery_id = 1
-                            output_dir = (
-                                root
-                                / "outputs"
-                                / "dashboard_uploads"
-                                / uuid.uuid4().hex
-                            )
-                            output_dir.mkdir(parents=True, exist_ok=True)
-                            source_video = output_dir / f"input{upload.suffix.lower() or '.mp4'}"
-                            shutil.copy2(upload, source_video)
-                            if (initial_x is None) != (initial_y is None):
-                                raise ValueError(
-                                    "Provide both initial ball coordinates, or leave both blank."
-                                )
-                            initial_point = (
-                                (float(initial_x), float(initial_y))
-                                if initial_x is not None and initial_y is not None
+                            config = (
+                                _validate_tracking_config(tracking_settings)
+                                if tracking_choice == "Semi-automatic anchors"
                                 else None
                             )
-                            processing_result = _run_video_processor(
+                            result = _process_experimental_upload(
+                                root,
+                                upload_path,
                                 video_processor,
-                                source_video,
-                                output_dir,
-                                delivery_id=delivery_id,
-                                initial_point=initial_point,
+                                models,
+                                model_name,
+                                float(slow_factor),
+                                tracking_config=config,
                             )
-                            if not isinstance(processing_result, dict):
-                                raise ValueError(
-                                    "process_video() must return a dictionary of output paths."
-                                )
-                            trajectory_path = _resolve_result_path(
-                                processing_result.get("trajectory_csv"),
-                                output_dir,
+                            return (
+                                result["status"],
+                                result["source_video"],
+                                result["annotated_video"],
+                                result["download_file"],
+                                result["bounce_message"],
+                                result["prediction_message"],
+                                result["coverage"],
+                                result["tracking_details"],
                             )
-                            bounce_value = processing_result.get("bounce_results")
-                            bounce_results = _resolve_result_path(bounce_value, output_dir)
-                            if bounce_results is None and isinstance(bounce_value, dict):
-                                bounce_results = bounce_value
-                            if trajectory_path is None:
-                                returned_video = _resolve_result_path(
-                                    processing_result.get("annotated_video"),
-                                    output_dir,
-                                )
-                                return (
-                                    "Video processing completed, but no trajectory CSV "
-                                    "was returned; prediction overlay is unavailable.",
-                                    str(source_video),
-                                    str(returned_video) if returned_video else None,
-                                    str(returned_video) if returned_video else None,
-                                    "Bounce coordinates unavailable.",
-                                    "Prediction error unavailable.",
-                                )
-                        else:
-                            if initial_x is not None or initial_y is not None:
-                                raise ValueError(
-                                    "Initial ball coordinates apply to uploaded videos only."
-                                )
-                            delivery_id = _delivery_id_from_choice(delivery_choice)
-                            if delivery_id is None or delivery_id not in deliveries:
-                                raise FileNotFoundError(
-                                    "Select an existing delivery or upload a video."
-                                )
-                            record = deliveries[delivery_id]
-                            source_video = _video_for_delivery(root, delivery_id)
-                            trajectory_path = record["trajectory"]
-                            bounce_results = record["bounce"] if record["bounce"].is_file() else None
-                            output_dir = (
-                                root
-                                / "outputs"
-                                / "visualizations"
-                                / "dashboard"
-                                / f"delivery_{delivery_id:02d}"
+                        if mode != REVIEWED_MODE:
+                            raise ValueError("Select a supported analysis mode.")
+                        delivery_id = _delivery_id_from_choice(delivery_choice)
+                        if delivery_id is None or delivery_id not in reviewed_deliveries:
+                            raise FileNotFoundError(
+                                "Select one of the five reviewed deliveries."
                             )
+                        record = reviewed_deliveries[delivery_id]
+                        source_video = _video_for_delivery(root, delivery_id)
+                        trajectory_path = record["trajectory"]
+                        bounce_results = _bounce_results_with_coordinates(
+                            record["bounce"] if record["bounce"].is_file() else None,
+                            record["directory"],
+                            delivery_id,
+                        )
+                        output_dir = (
+                            root
+                            / "outputs"
+                            / "visualizations"
+                            / "dashboard"
+                            / f"delivery_{delivery_id:02d}"
+                        )
                         if source_video is None or not source_video.is_file():
                             raise FileNotFoundError(
-                                f"Original video not found for delivery {delivery_id}: "
-                                f"{source_video}"
+                                f"Original video not found for reviewed delivery "
+                                f"{delivery_id}: {source_video}"
                             )
-                        if trajectory_path is None or not trajectory_path.is_file():
+                        if not trajectory_path.is_file():
                             raise FileNotFoundError(
-                                f"Trajectory CSV not found for delivery {delivery_id}."
+                                f"Trajectory CSV not found for reviewed delivery {delivery_id}."
                             )
-
-                        model = _load_model_once(str(models[model_name].resolve()))
+                        model = (
+                            "baseline"
+                            if model_name == "Baseline"
+                            else _load_model_once(str(models[model_name].resolve()))
+                        )
+                        predictors: dict[str, Any] = {model_name: model}
+                        if model_name != "Baseline":
+                            predictors["Baseline"] = "baseline"
                         artifacts = visualize_delivery(
                             video_path=source_video,
                             trajectory=trajectory_path,
-                            predictors={model_name: model, "Baseline": "baseline"},
+                            predictors=predictors,
                             output_dir=output_dir,
                             delivery_id=delivery_id,
                             model_name=model_name,
                             bounce_results=bounce_results,
                             slow_motion_factor=float(slow_factor),
                         )
-                        record = artifacts["prediction_records"][artifacts["origin_frame"]][
-                            model_name
-                        ]
+                        forecast = artifacts["prediction_records"][
+                            artifacts["origin_frame"]
+                        ][model_name]
                         point = artifacts.get("bounce_point")
+                        bounce_frame = artifacts.get("bounce_frame")
                         if point is None:
-                            bounce_text = "**Estimated bounce:** unavailable"
-                        elif artifacts.get("bounce_frame") is None:
+                            bounce_text = "**Estimated bounce:** unavailable."
+                        elif bounce_frame is None:
                             bounce_text = (
                                 f"**Estimated bounce:** ({point[0]:.1f}, "
                                 f"{point[1]:.1f}) px; event frame unavailable, "
-                                "so the marker is suppressed."
+                                "so its marker is suppressed."
                             )
                         else:
                             bounce_text = (
                                 f"**Estimated bounce:** ({point[0]:.1f}, "
-                                f"{point[1]:.1f}) px at frame "
-                                f"{artifacts['bounce_frame']}"
+                                f"{point[1]:.1f}) px at frame {bounce_frame}."
                             )
                         error_text = (
-                            f"**Prediction ADE:** {record['prediction_error_px']:.2f} px"
-                            if record["prediction_error_px"] is not None
-                            else "**Prediction ADE:** unavailable (no visible future targets)"
+                            f"**Prediction ADE:** "
+                            f"{forecast['prediction_error_px']:.2f} px."
+                            if forecast["prediction_error_px"] is not None
+                            else "**Prediction ADE:** unavailable (no visible future targets)."
                         )
                         return (
-                            f"Analysis complete — Delivery {delivery_id:02d}, "
+                            f"Reviewed delivery complete — Delivery {delivery_id:02d}, "
                             f"forecast origin {artifacts['origin_frame']}.",
                             str(source_video),
                             str(artifacts["annotated_video"]),
                             str(artifacts["annotated_video"]),
                             bounce_text,
                             error_text,
+                            None,
+                            "Reviewed trajectory reused unchanged; no tracking rerun.",
                         )
                     except (
                         FileNotFoundError,
                         KeyError,
+                        ModuleNotFoundError,
                         OSError,
                         TypeError,
                         ValueError,
                         RuntimeError,
                     ) as error:
+                        original = (
+                            upload_path
+                            if mode == EXPERIMENTAL_MODE and upload_path
+                            else str(source_video)
+                            if source_video and source_video.is_file()
+                            else None
+                        )
                         return (
                             f"**Analysis unavailable:** {error}",
-                            str(source_video) if source_video and source_video.is_file() else None,
+                            original,
                             None,
                             None,
-                            "**Estimated bounce:** unavailable",
-                            "**Prediction ADE:** unavailable",
+                            "**Estimated bounce:** unavailable.",
+                            "**Prediction unavailable.**",
+                            None,
+                            "Tracking details unavailable.",
                         )
 
                 analyze_button.click(
                     analyze_delivery,
                     inputs=[
-                        delivery_input,
+                        analysis_mode,
+                        reviewed_delivery,
                         upload_input,
                         video_model,
                         slow_motion,
-                        initial_ball_x,
-                        initial_ball_y,
+                        tracking_mode,
+                        tracking_config,
                     ],
                     outputs=[
                         analysis_status,
@@ -1415,6 +1743,8 @@ def build_dashboard(
                         download_file,
                         bounce_output,
                         error_output,
+                        tracking_coverage,
+                        tracking_details,
                     ],
                 )
 

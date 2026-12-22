@@ -75,7 +75,31 @@ real-world result is Transformer ADE **90.02 px** across five deliveries.
 - [x] Saad: implement experimental image-space LBW wicket intersection with
   configurable stump alignment and explicit insufficient-data behavior.
 - [x] Saad: keep Bilal's `process_video()` import optional and support initial
-  ball-point handoff when the available CV pipeline accepts it.
+  semi-automatic tracking settings when the CV pipeline is available.
 - [x] Saad: add regression tests and run the complete local suite.
 - [ ] Saad + Bilal: verify the demonstrations against the actual Drive assets
   and the final CV pipeline interface; those files are not present locally.
+
+## Step 15: Final Computer Vision integration
+
+- [x] Saad: integrate Bilal's `process_video()` API and `tracking.json` anchor
+  contract without replacing the reviewed trajectory workflow.
+- [x] Saad: make Reviewed Delivery Mode the default and limit it to reviewed
+  deliveries 01–05; retain all available model choices and the baseline.
+- [x] Saad: isolate uploads under `outputs/experimental_uploads/`, report
+  coverage plus detected/missing frames, and gate predictions below 50%
+  coverage or without a sufficiently observed complete prediction window.
+- [x] Saad: preserve invisible-frame masks and ignore null estimated bounce
+  coordinates rather than treating them as observations.
+- [x] Saad: preserve the UltraEdge, Virtual Hot Spot, 3D and LBW integrations;
+  document that uploads and tracking are experimental.
+- [x] Saad: consolidate OpenCV dependencies and document FFmpeg/ffprobe and
+  private Google Colab launch steps.
+- [x] Saad: run the complete local test suite and compile checks.
+- [x] Saad: regenerate `cricvision_src.zip` with `app.py`, `src/`, and
+  `requirements.txt`.
+- [ ] Saad: commit and push Step 15 to `saad-dl`; do not merge to `main`.
+
+The local workspace does not contain Bilal's Google Drive videos or the
+trained checkpoint files, so real Drive playback and checkpoint compatibility
+remain to be confirmed in Colab.

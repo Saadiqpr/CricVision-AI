@@ -3,10 +3,9 @@
 CricVision AI is a university computer-vision project to track a cricket ball
 through video and predict its short-term trajectory. The repository defines
 the shared data contract, synthetic and real-data sequence pipelines, four
-trajectory-prediction models, and team workflow. Video detection and tracking
-remain active integration work. The Gradio dashboard presents saved model
-results and available trajectory-analysis tools without inventing missing
-results.
+trajectory-prediction models, and an experimental computer-vision upload path.
+The dashboard defaults to the five reviewed deliveries; new uploads are isolated
+from those datasets and predictions are gated on tracking quality.
 
 ## Research question
 
@@ -39,17 +38,19 @@ Ultralytics, Matplotlib, Plotly, Gradio, Jupyter, and ipykernel.
 - `weights/`, `results/`, `tests/`, and `docs/`: model outputs, results, tests,
   and project documentation.
 
-Bilal's planned integration entry point is:
+Bilal's integrated processing entry point is:
 
 ```python
 process_video(video_path, output_dir, delivery_id=1)
 ```
 
-It will return a dictionary with `trajectory_csv`, `metadata_json`,
+It returns a dictionary with `trajectory_csv`, `metadata_json`,
 `annotated_video`, `bounce_results`, `edge_results`, and `audio_waveform`.
-Unavailable optional outputs may be `None`. See [DATA_FORMAT.md](DATA_FORMAT.md)
-for the CSV and metadata contract. The function is not implemented in this
-repository yet; the dashboard detects it when Bilal adds the integration.
+Unavailable optional outputs may be `None`. The dashboard imports this
+function optionally and saves each upload under a new
+`outputs/experimental_uploads/<id>/` directory. Semi-automatic initialization
+uses the `tracking.json` anchors documented in [CV_HANDOFF.md](CV_HANDOFF.md).
+See [DATA_FORMAT.md](DATA_FORMAT.md) for the CSV and metadata contract.
 
 ## Installation
 
@@ -151,22 +152,66 @@ onward, using the frame in `bounce_results.json` or the trajectory CSV.
 ### Gradio dashboard
 
 The five dashboard tabs show project status, video analysis, saved model
-comparisons, trajectory analytics, and separate DRS demonstrations. Real evaluation
-metrics and synthetic test metrics remain separate. The dashboard reads
+comparisons, trajectory analytics, and separate DRS demonstrations. Video
+Analysis opens in **Reviewed Delivery Mode (Default)** and uses only available
+reviewed deliveries 01–05. **Experimental Video Upload** calls Bilal's
+`process_video(video_path, output_dir, delivery_id=1)` and stores results in a
+unique upload folder; it never writes into the reviewed delivery folders.
+Tracking coverage and detected/missing frame IDs are calculated from the
+returned trajectory CSV. Upload predictions are suppressed below 50% coverage,
+or when no complete 10-input/5-output window has at least five visible input
+frames and a visible comparison target. This is a conservative experimental
+quality gate, not a validated accuracy threshold. Automatic tracking achieved
+21.51% coverage on Bilal's reference clip and should not be treated as reliable.
+Semi-automatic initialization accepts two consecutive original-pixel anchors,
+and still applies the same coverage/window checks.
+
+Real evaluation metrics and synthetic test metrics remain separate. The dashboard reads
 `outputs/delivery_*/trajectory.csv`, metadata and bounce files,
 `outputs/trained_models/`, and the documented metrics CSVs under
 `outputs/graphs/`. Missing metrics, checkpoints, or video-analysis outputs are
 reported as unavailable rather than replaced with sample values.
 
 For Google Drive, set `CRICVISION_PROJECT_DIR` to the mounted
-`CricVision-AI` directory before importing `app.py`. Video uploads call
-Bilal's `process_video(video_path, output_dir, delivery_id=1)` when that
-integration is importable or supplied to `build_dashboard()`. Until then,
-upload processing is clearly marked as pending. Optional initial ball X/Y
-coordinates can be supplied for uploaded clips when the CV pipeline accepts
-`initial_point`/`tracking_point`, or exposes `initialize_tracking()` or
-`initialize_tracker()` and accepts the returned state as a tracking
-initialization argument.
+`CricVision-AI` directory before importing `app.py`. FFmpeg and ffprobe must be
+available on `PATH` for upload previews and media timing. The app always starts
+with `share=False`; public sharing is disabled.
+
+#### Colab installation and launch
+
+Mount Drive and set the project directory:
+
+```python
+from google.colab import drive
+drive.mount("/content/drive")
+
+from pathlib import Path
+PROJECT_DIR = Path("/content/drive/MyDrive/CricVision-AI")
+```
+
+Install FFmpeg and the project dependencies:
+
+```bash
+!apt-get -qq update && apt-get -qq install -y ffmpeg
+!python -m pip install -r /content/drive/MyDrive/CricVision-AI/requirements.txt
+```
+
+Launch without public sharing:
+
+```python
+import os
+import sys
+os.environ["CRICVISION_PROJECT_DIR"] = str(PROJECT_DIR)
+sys.path.insert(0, str(PROJECT_DIR))
+
+from app import build_dashboard
+demo = build_dashboard(PROJECT_DIR)
+demo.queue().launch(share=False)
+```
+
+Install a PyTorch build suitable for the selected Colab runtime before the
+requirements file if Colab's preinstalled build is not appropriate. Keep
+uploads and generated results in the mounted Drive project folder.
 
 The DRS tab reads the separate `outputs/ultraedge/` folder for
 `original_audio.wav`, `audio_waveform.png`, `spike_detection.png`, and
