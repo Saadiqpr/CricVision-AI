@@ -34,10 +34,16 @@ class Simulation3DTests(unittest.TestCase):
 
         names = {trace.name for trace in figure.data}
         self.assertIn("Stumps at both ends", names)
+        self.assertIn("Cricket field", names)
+        self.assertIn("Pitch", names)
         self.assertIn("Observed", names)
         self.assertIn("Predicted", names)
         self.assertIn("Estimated bounce", names)
         self.assertEqual(len(figure.frames), 15)
+        self.assertGreaterEqual(figure.layout.height, 600)
+        self.assertFalse(figure.layout.scene.xaxis.visible)
+        self.assertFalse(figure.layout.scene.yaxis.visible)
+        self.assertFalse(figure.layout.scene.zaxis.visible)
         observed_trace = next(trace for trace in figure.data if trace.name == "Observed")
         self.assertIsNone(observed_trace.x[3])
         bounce_trace_index = figure.frames[0].traces[2]
@@ -45,8 +51,26 @@ class Simulation3DTests(unittest.TestCase):
         self.assertEqual(figure.frames[5].data[2].x, (float((0.5 - 0.5) * 3.66),))
         self.assertEqual(figure.frames[5].traces[2], bounce_trace_index)
         self.assertIn("not physically calibrated", figure.layout.title.text)
-        self.assertEqual(figure.layout.updatemenus[0].buttons[0].label, "▶ Replay")
+        self.assertEqual(figure.layout.updatemenus[0].buttons[0].label, "Play")
+        self.assertEqual(figure.layout.updatemenus[0].buttons[1].label, "Replay")
+        self.assertIn(
+            "Bowler camera",
+            [button.label for button in figure.layout.updatemenus[1].buttons],
+        )
         figure.to_json()
+
+    def test_slow_motion_control_scales_animation_duration(self):
+        observed = np.full((10, 2), 0.5)
+        predicted = np.full((5, 2), 0.5)
+
+        figure = build_trajectory_3d_figure(
+            observed,
+            np.ones(10, dtype=bool),
+            predicted,
+            slow_motion_factor=5,
+        )
+
+        self.assertEqual(figure.layout.updatemenus[0].buttons[0].args[1]["frame"]["duration"], 200)
 
     def test_rejects_mismatched_visibility_mask(self):
         with self.assertRaisesRegex(ValueError, "observed_mask"):
@@ -97,10 +121,13 @@ class LBWSimulationTests(unittest.TestCase):
         result, figure = simulate_lbw(None)
 
         self.assertEqual(result["status"], "insufficient data")
-        self.assertIn(
-            "Insufficient trajectory data",
-            [annotation.text for annotation in figure.layout.annotations],
+        self.assertTrue(
+            any(
+                "Select a delivery" in annotation.text
+                for annotation in figure.layout.annotations
+            )
         )
+        self.assertEqual(len(figure.layout.shapes), 8)
 
     def test_does_not_connect_across_missing_prediction_frames(self):
         result, figure = simulate_lbw(

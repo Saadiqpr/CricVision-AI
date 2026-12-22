@@ -119,3 +119,23 @@ remain to be confirmed in Colab.
 - [x] Saad: regenerate `cricvision_src.zip` with the media cache and browser
   playback fixes.
 - [x] Saad: commit and push the media repair to `saad-dl`.
+
+## Final refinement — offline cricket analytics UI
+
+- [x] Saad: checkpoint the existing Windows/offline source on `saad-dl`;
+  downloaded media and trained weights remain Git-ignored.
+- [x] Saad: inspect the current Gradio sections, shared CV pipeline contract,
+  media cache, model analytics, and 3D/LBW visualization APIs.
+- [x] Saad: redesign the six-section navigation, dashboard analytics,
+  responsive cards, readiness states, and shared active-video context.
+- [x] Saad: extend Match Analysis with per-video frame selection, manual
+  original-pixel anchors, review-data preservation, and isolated uploads.
+- [x] Saad: combine model metrics, trajectory, coordinate, pixel-error, and
+  attention visualizations in AI Laboratory.
+- [x] Saad: retain the broadcast-style 3D cricket scene and front-facing
+  illustrative wicket simulation.
+- [x] Saad: add active-video UltraEdge and manual RGB Hot Spot workflows while
+  retaining the separate saved demonstrations.
+- [x] Saad: run the full 61-test suite, including silent-audio and invalid-video
+  handling; inspect dashboard sections and media, and restart privately on
+  `127.0.0.1:7860` with an HTTP 200 response.

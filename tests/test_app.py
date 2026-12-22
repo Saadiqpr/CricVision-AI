@@ -1,6 +1,7 @@
 """Dashboard initialization and saved-result discovery tests."""
 
 import json
+import subprocess
 import tempfile
 import unittest
 import wave
@@ -17,17 +18,24 @@ from app import (
     EXPERIMENTAL_MODE,
     REVIEWED_MODE,
     _best_model,
+    _active_video_output_dir,
+    _active_frame_range,
+    _analyze_active_video_audio,
     _eligible_upload_origin,
     _load_model_once,
     _hotspot_view,
+    _plot_trajectory_analytics,
     _preferred_delivery_frame,
     _process_experimental_upload,
     _project_snapshot,
+    _reviewed_active_state,
     _run_video_processor,
     _selected_forecast,
     _tracking_quality,
+    _upload_active_state,
     _validate_tracking_config,
     _ultraedge_view,
+    _video_properties,
     build_dashboard,
     launch_dashboard,
     resolve_project_root,
@@ -65,15 +73,21 @@ class DashboardTests(unittest.TestCase):
                 if component.get("type") == "tabitem"
             ]
             self.assertEqual(
-                tabs,
+                tabs[:3],
                 [
                     "Dashboard",
-                    "Video Analysis",
-                    "Model Comparison",
-                    "Trajectory Analytics",
-                    "DRS Simulation",
+                    "Match Analysis",
+                    "AI Laboratory",
                 ],
             )
+            for expected_tab in (
+                "Model Performance",
+                "Trajectory Analytics",
+                "Hawk-Eye Simulation",
+                "UltraEdge",
+                "Virtual Hot Spot",
+            ):
+                self.assertIn(expected_tab, tabs)
             video_mode = next(
                 component["props"]
                 for component in dashboard.config["components"]
@@ -144,6 +158,76 @@ class DashboardTests(unittest.TestCase):
                 )
             )
 
+    def test_active_video_frame_range_uses_source_video_length(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            video_dir = root / "data" / "raw_videos"
+            delivery_dir = root / "outputs" / "delivery_01"
+            video_dir.mkdir(parents=True)
+            delivery_dir.mkdir(parents=True)
+            video_path = video_dir / "delivery_01.mp4"
+            writer = cv2.VideoWriter(
+                str(video_path),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                25,
+                (32, 24),
+            )
+            for frame in range(21):
+                writer.write(np.full((24, 32, 3), frame, dtype=np.uint8))
+            writer.release()
+            trajectory_path = delivery_dir / "trajectory.csv"
+            pd.DataFrame(
+                [{"frame": frame, "x": frame, "y": frame, "visible": 1}
+                 for frame in range(10)]
+            ).to_csv(trajectory_path, index=False)
+            metadata_path = delivery_dir / "metadata.json"
+            metadata_path.write_text(
+                json.dumps({"width": 32, "height": 24, "total_frames": 10}),
+                encoding="utf-8",
+            )
+            state = _reviewed_active_state(
+                root,
+                1,
+                {
+                    1: {
+                        "directory": delivery_dir,
+                        "trajectory": trajectory_path,
+                        "metadata": metadata_path,
+                        "bounce": delivery_dir / "bounce_results.json",
+                    }
+                },
+            )
+
+            self.assertEqual(_active_frame_range(state), (20, 0))
+
+    def test_trajectory_error_plot_excludes_invisible_future_targets(self):
+        actual = np.asarray(
+            [
+                [11.0, 0.0],
+                [np.nan, np.nan],
+                [13.0, 0.0],
+                [np.nan, np.nan],
+                [15.0, 0.0],
+            ]
+        )
+        forecast = {
+            "input_frames": np.arange(10),
+            "input_mask": np.ones(10, dtype=bool),
+            "input_coordinates": np.column_stack((np.arange(10), np.arange(10))),
+            "actual_frames": np.arange(11, 16),
+            "actual_mask": np.asarray([True, False, True, False, True]),
+            "actual_coordinates": actual,
+            "predicted_coordinates": np.asarray(
+                [[10.0, 0.0], [12.0, 0.0], [12.0, 0.0], [14.0, 0.0], [14.0, 0.0]]
+            ),
+            "origin_frame": 10,
+        }
+
+        _, _, _, error_plot = _plot_trajectory_analytics(forecast, None, None)
+
+        self.assertEqual(list(error_plot.data[0].x), [11, 13, 15])
+        self.assertTrue(np.isfinite(np.asarray(error_plot.data[0].y)).all())
+
     def test_dashboard_uses_pil_for_saved_image_components(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -169,7 +253,7 @@ class DashboardTests(unittest.TestCase):
             )
             for component in components:
                 if component.get("type") == "image":
-                    self.assertEqual(component["props"]["type"], "pil")
+                    self.assertIn(component["props"]["type"], {"pil", "numpy"})
 
     def test_launch_allows_only_the_dedicated_media_cache_and_never_shares(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -285,13 +369,24 @@ class DashboardTests(unittest.TestCase):
 
             self.assertIsInstance(dashboard, gr.Blocks)
             self.assertIn(
-                "DRS Simulation",
+                "Hawk-Eye Simulation",
                 [
                     component.get("props", {}).get("label")
                     for component in dashboard.config.get("components", [])
                     if component.get("type") == "tabitem"
                 ],
             )
+            component_labels = {
+                component.get("props", {}).get("label")
+                for component in dashboard.config["components"]
+            }
+            component_values = [
+                component.get("props", {}).get("value")
+                for component in dashboard.config["components"]
+            ]
+            self.assertIn("Analyze active video audio", component_values)
+            self.assertIn("Manual RGB simulation replay", component_labels)
+            self.assertIn("Click the ball to add an anchor", component_labels)
 
     def test_standardizes_long_form_metrics(self):
         metrics = standardize_metrics(
@@ -347,6 +442,114 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("UNVERIFIED", timing)
             self.assertIn("not confirmed contact", timing)
 
+    def test_active_video_audio_analysis_is_isolated_and_unverified(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            silent_video = root / "silent.mp4"
+            writer = cv2.VideoWriter(
+                str(silent_video),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                25,
+                (32, 24),
+            )
+            for frame in range(15):
+                writer.write(np.full((24, 32, 3), frame, dtype=np.uint8))
+            writer.release()
+            video_with_audio = root / "delivery.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(silent_video),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1500:duration=0.1,apad=pad_dur=0.5",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    str(video_with_audio),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            state = {
+                **_upload_active_state(video_with_audio),
+                "selected_frame": 3,
+            }
+            media = MediaCache(root, root / "runtime-media")
+
+            audio, waveform, spikes, result, status, timing, updated = (
+                _analyze_active_video_audio(root, state, media)
+            )
+
+            self.assertTrue(Path(audio).is_file())
+            self.assertIsNotNone(waveform)
+            self.assertFalse(result["synchronization_verified"])
+            self.assertEqual(
+                result["contact_status"],
+                "Inconclusive",
+            )
+            self.assertIn("UNVERIFIED", timing)
+            self.assertIn("not establish ball contact", status)
+            self.assertTrue(Path(updated["edge_results_path"]).is_file())
+            self.assertTrue(
+                Path(updated["edge_results_path"]).is_relative_to(
+                    root / "outputs" / "active_video_demos"
+                )
+            )
+            self.assertEqual(
+                Path(updated["edge_results_path"]).parent,
+                _active_video_output_dir(root, video_with_audio) / "ultraedge",
+            )
+            self.assertFalse((root / "outputs" / "ultraedge" / "edge_results.json").exists())
+
+    def test_active_video_audio_handles_silent_video_without_fake_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            video = root / "silent.mp4"
+            writer = cv2.VideoWriter(
+                str(video),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                25,
+                (32, 24),
+            )
+            for frame in range(12):
+                writer.write(np.full((24, 32, 3), frame, dtype=np.uint8))
+            writer.release()
+
+            audio, waveform, _, result, status, _, updated = _analyze_active_video_audio(
+                root,
+                _upload_active_state(video),
+                MediaCache(root, root / "runtime-media"),
+            )
+
+            self.assertIsNone(audio)
+            self.assertIsNone(waveform)
+            self.assertIsNone(result)
+            self.assertIn("No audio stream was detected", status)
+            self.assertIsNone(updated["audio_path"])
+
+    def test_video_properties_reports_missing_unsupported_and_undecodable_files(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with self.assertRaises(FileNotFoundError):
+                _video_properties(root / "missing.mp4")
+
+            unsupported = root / "clip.txt"
+            unsupported.write_text("not a video", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unsupported video format"):
+                _video_properties(unsupported)
+
+            undecodable = root / "broken.mp4"
+            undecodable.write_text("not a video", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Could not open video"):
+                _video_properties(undecodable)
+
     def test_hotspot_outputs_are_loaded_from_separate_match_folder(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -394,8 +597,10 @@ class DashboardTests(unittest.TestCase):
             original, highlighted, _, status, _ = _hotspot_view(root)
 
             self.assertEqual(original.size, (14, 12))
-            self.assertEqual(highlighted.size, (14, 12))
+            self.assertIsNone(highlighted)
             self.assertIn("combined virtual_hotspot.png", status)
+            self.assertIn("displayed once", status)
+            self.assertNotIn("not found", status)
 
     def test_semi_automatic_config_matches_documented_tracking_json_contract(self):
         config = _validate_tracking_config(

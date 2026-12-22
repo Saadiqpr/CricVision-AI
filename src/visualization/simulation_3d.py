@@ -51,6 +51,55 @@ def _line_trace(
     )
 
 
+def _cylinder_trace(
+    start: tuple[float, float, float],
+    end: tuple[float, float, float],
+    radius: float,
+    *,
+    name: str,
+    color: str,
+) -> go.Mesh3d:
+    start_point = np.asarray(start, dtype=np.float64)
+    end_point = np.asarray(end, dtype=np.float64)
+    direction = end_point - start_point
+    direction /= np.linalg.norm(direction)
+    reference = np.array([0.0, 1.0, 0.0])
+    if abs(float(direction @ reference)) > 0.95:
+        reference = np.array([1.0, 0.0, 0.0])
+    axis_a = np.cross(direction, reference)
+    axis_a /= np.linalg.norm(axis_a)
+    axis_b = np.cross(direction, axis_a)
+    angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+    ring = [
+        radius * (np.cos(angle) * axis_a + np.sin(angle) * axis_b)
+        for angle in angles
+    ]
+    vertices = [start_point + offset for offset in ring]
+    vertices.extend(end_point + offset for offset in ring)
+    size = len(ring)
+    first_faces: list[int] = []
+    second_faces: list[int] = []
+    third_faces: list[int] = []
+    for index in range(size):
+        following = (index + 1) % size
+        first_faces.extend((index, following))
+        second_faces.extend((following, following + size))
+        third_faces.extend((index + size, index + size))
+    return go.Mesh3d(
+        x=[float(point[0]) for point in vertices],
+        y=[float(point[1]) for point in vertices],
+        z=[float(point[2]) for point in vertices],
+        i=first_faces,
+        j=second_faces,
+        k=third_faces,
+        color=color,
+        name=name,
+        flatshading=True,
+        lighting={"ambient": 0.6, "diffuse": 0.8, "specular": 0.3, "roughness": 0.45},
+        showscale=False,
+    )
+
+
 def build_trajectory_3d_figure(
     observed_coordinates: Any,
     observed_mask: Any,
@@ -62,6 +111,7 @@ def build_trajectory_3d_figure(
     bounce_frame: int | None = None,
     delivery_id: int | str | None = None,
     model_name: str = "Model",
+    slow_motion_factor: float = 5.0,
 ) -> go.Figure:
     """Create an animated 3D view from normalized image-space coordinates.
 
@@ -84,6 +134,8 @@ def build_trajectory_3d_figure(
     predicted = _coordinates(predicted_coordinates, "predicted_coordinates")
     if len(predicted) == 0:
         raise ValueError("predicted_coordinates must contain at least one future point")
+    if not np.isfinite(slow_motion_factor) or not 1.0 <= slow_motion_factor <= 8.0:
+        raise ValueError("slow_motion_factor must be between 1 and 8")
 
     history_frames = (
         np.arange(len(observed), dtype=np.int64)
@@ -118,61 +170,106 @@ def build_trajectory_3d_figure(
 
     figure = go.Figure()
     half_width = PITCH_WIDTH_M / 2
+    field_half_width = 17.0
+    field_near, field_far = -8.0, PITCH_LENGTH_M + 8.0
     figure.add_trace(
-        go.Scatter3d(
-            x=[-half_width, half_width, half_width, -half_width, -half_width],
-            y=[0, 0, 0, 0, 0],
-            z=[0, 0, PITCH_LENGTH_M, PITCH_LENGTH_M, 0],
-            mode="lines",
-            name="Pitch boundary",
-            line={"color": "#90a4ae", "width": 3},
-            showlegend=False,
+        go.Mesh3d(
+            x=[-field_half_width, field_half_width, field_half_width, -field_half_width],
+            y=[-0.01] * 4,
+            z=[field_near, field_near, field_far, field_far],
+            i=[0, 0],
+            j=[1, 2],
+            k=[2, 3],
+            color="#28764D",
+            name="Cricket field",
+            flatshading=True,
+            lighting={"ambient": 0.8, "diffuse": 0.35},
+            showscale=False,
+            hoverinfo="skip",
+        )
+    )
+    figure.add_trace(
+        go.Mesh3d(
+            x=[-half_width, half_width, half_width, -half_width],
+            y=[0.015] * 4,
+            z=[0, 0, PITCH_LENGTH_M, PITCH_LENGTH_M],
+            i=[0, 0],
+            j=[1, 2],
+            k=[2, 3],
+            color="#987049",
+            name="Pitch",
+            flatshading=True,
+            lighting={"ambient": 0.72, "diffuse": 0.5},
+            showscale=False,
+            hoverinfo="skip",
         )
     )
     crease_x: list[float | None] = []
     crease_y: list[float | None] = []
     crease_z: list[float | None] = []
-    stumps_x: list[float | None] = []
-    stumps_y: list[float | None] = []
-    stumps_z: list[float | None] = []
     stump_spacing = 0.0762
-    for end_z in (0.0, PITCH_LENGTH_M):
+    stump_traces: list[go.Mesh3d] = []
+    bail_traces: list[go.Mesh3d] = []
+    for end_z in (0.25, PITCH_LENGTH_M - 0.25):
         crease_x.extend([-half_width, half_width, None])
-        crease_y.extend([0, 0, None])
-        crease_z.extend([end_z, end_z, None])
+        crease_y.extend([0.03, 0.03, None])
+        crease_z.extend([end_z - 1.22, end_z - 1.22, None])
+        crease_x.extend([-half_width, half_width, None])
+        crease_y.extend([0.03, 0.03, None])
+        crease_z.extend([end_z + 1.22, end_z + 1.22, None])
         for stump_index in (-1, 0, 1):
             stump_x = stump_index * stump_spacing
-            stumps_x.extend([stump_x, stump_x, None])
-            stumps_y.extend([0, WICKET_HEIGHT_M, None])
-            stumps_z.extend([end_z, end_z, None])
+            stump_traces.append(
+                _cylinder_trace(
+                    (stump_x, 0.02, end_z),
+                    (stump_x, WICKET_HEIGHT_M, end_z),
+                    0.021,
+                    name="Wooden stump",
+                    color="#D29A55",
+                )
+            )
+        for bail_offset in (-0.0381, 0.0381):
+            bail_traces.append(
+                _cylinder_trace(
+                    (bail_offset - 0.0381, WICKET_HEIGHT_M + 0.018, end_z),
+                    (bail_offset + 0.0381, WICKET_HEIGHT_M + 0.018, end_z),
+                    0.017,
+                    name="Wooden bail",
+                    color="#E5B86A",
+                )
+            )
     figure.add_trace(
         go.Scatter3d(
             x=crease_x,
             y=crease_y,
             z=crease_z,
             mode="lines",
-            name="Creases",
-            line={"color": "#d9e2e8", "width": 3, "dash": "dot"},
+            name="White crease markings",
+            line={"color": "#F8FAFC", "width": 5},
             showlegend=False,
+            hoverinfo="skip",
         )
     )
     figure.add_trace(
         go.Scatter3d(
-            x=stumps_x,
-            y=stumps_y,
-            z=stumps_z,
-            mode="lines",
+            x=[None],
+            y=[None],
+            z=[None],
+            mode="markers",
             name="Stumps at both ends",
-            line={"color": "#f2f5f7", "width": 8},
+            marker={"color": "#D29A55", "size": 7},
         )
     )
+    for trace in stump_traces + bail_traces:
+        trace.showlegend = False
+        figure.add_trace(trace)
     observed_trace = len(figure.data)
     figure.add_trace(
-        _line_trace(obs_x, obs_y, obs_z, name="Observed", color="#12c98a")
+        _line_trace(obs_x, obs_y, obs_z, name="Observed", color="#00D4A0")
     )
     predicted_trace = len(figure.data)
     figure.add_trace(
-        _line_trace(pred_x_full, pred_y_full, pred_z_full, name="Predicted", color="#ef5350")
+        _line_trace(pred_x_full, pred_y_full, pred_z_full, name="Predicted", color="#FF4D67")
     )
 
     bounce_trace = len(figure.data)
@@ -203,18 +300,28 @@ def build_trajectory_3d_figure(
             z=bounce_xyz[2],
             mode="markers",
             name="Estimated bounce",
-            marker={"color": "#ffd54f", "size": 9, "symbol": "diamond"},
+            marker={"color": "#FFB020", "size": 9, "symbol": "diamond"},
         )
     )
     ball_trace = len(figure.data)
+    first_visible = np.flatnonzero(mask)
+    first_point = (
+        (obs_x[int(first_visible[0])], obs_y[int(first_visible[0])], obs_z[int(first_visible[0])])
+        if first_visible.size
+        else (pred_x[0], pred_y[0], pred_z[0])
+    )
     figure.add_trace(
         go.Scatter3d(
-            x=[],
-            y=[],
-            z=[],
+            x=[first_point[0]],
+            y=[first_point[1]],
+            z=[first_point[2]],
             mode="markers",
             name="Replay ball",
-            marker={"color": "#ffffff", "size": 7, "line": {"color": "#17212b", "width": 1}},
+            marker={
+                "color": "#FF4D67",
+                "size": 10,
+                "line": {"color": "#7f1d36", "width": 1},
+            },
             showlegend=False,
         )
     )
@@ -275,14 +382,14 @@ def build_trajectory_3d_figure(
                         visible_history_y,
                         visible_history_z,
                         name="Observed",
-                        color="#12c98a",
+                        color="#00D4A0",
                     ),
                     _line_trace(
                         visible_prediction,
                         visible_prediction_y,
                         visible_prediction_z,
                         name="Predicted",
-                        color="#ef5350",
+                        color="#FF4D67",
                     ),
                     go.Scatter3d(
                         x=bounce_values[0],
@@ -290,7 +397,7 @@ def build_trajectory_3d_figure(
                         z=bounce_values[2],
                         mode="markers",
                         name="Estimated bounce",
-                        marker={"color": "#ffd54f", "size": 9, "symbol": "diamond"},
+                        marker={"color": "#FFB020", "size": 9, "symbol": "diamond"},
                     ),
                     go.Scatter3d(
                         x=ball_values[0],
@@ -298,7 +405,11 @@ def build_trajectory_3d_figure(
                         z=ball_values[2],
                         mode="markers",
                         name="Replay ball",
-                        marker={"color": "#ffffff", "size": 7},
+                        marker={
+                            "color": "#FF4D67",
+                            "size": 10,
+                            "line": {"color": "#7f1d36", "width": 1},
+                        },
                         showlegend=False,
                     ),
                 ],
@@ -308,39 +419,78 @@ def build_trajectory_3d_figure(
     figure.frames = animation_frames
     figure.update_layout(
         title=(
-            f"Delivery {delivery_id} — {model_name}<br>"
-            "<sup>Approximate 3D simulation; depth is illustrative and not physically calibrated</sup>"
+            f"Delivery {delivery_id} · {model_name}<br>"
+            "<sup>Approximate 3D reconstruction; depth is illustrative and not physically calibrated</sup>"
         ),
         template="plotly_dark",
-        paper_bgcolor="#101f30",
-        plot_bgcolor="#101f30",
-        margin={"l": 10, "r": 10, "t": 70, "b": 10},
+        paper_bgcolor="#07111F",
+        plot_bgcolor="#07111F",
+        height=600,
+        margin={"l": 4, "r": 4, "t": 58, "b": 4},
+        legend={
+            "orientation": "h",
+            "y": -0.02,
+            "font": {"color": "#F1F5F9", "size": 11},
+        },
         scene={
-            "xaxis_title": "Lateral position (illustrative)",
-            "yaxis_title": "Ball height (illustrative)",
-            "zaxis_title": "Pitch depth (m; illustrative)",
-            "xaxis": {"range": [-half_width - 0.5, half_width + 0.5]},
-            "yaxis": {"range": [0, ILLUSTRATIVE_BALL_HEIGHT + 0.5]},
-            "zaxis": {"range": [0, PITCH_LENGTH_M]},
+            "xaxis": {
+                "range": [-field_half_width, field_half_width],
+                "visible": False,
+                "showbackground": False,
+                "showgrid": False,
+                "zeroline": False,
+            },
+            "yaxis": {
+                "range": [0, ILLUSTRATIVE_BALL_HEIGHT + 0.5],
+                "visible": False,
+                "showbackground": False,
+                "showgrid": False,
+                "zeroline": False,
+            },
+            "zaxis": {
+                "range": [field_near, field_far],
+                "visible": False,
+                "showbackground": False,
+                "showgrid": False,
+                "zeroline": False,
+            },
             "aspectmode": "manual",
-            "aspectratio": {"x": 1, "y": 0.65, "z": 2.4},
-            "camera": {"eye": {"x": 1.6, "y": 1.35, "z": 1.5}},
+            "aspectratio": {"x": 1.35, "y": 0.52, "z": 2.4},
+            "camera": {"eye": {"x": 1.2, "y": 0.78, "z": 1.4}},
         },
         updatemenus=[
             {
                 "type": "buttons",
                 "showactive": False,
-                "x": 0.02,
-                "y": 1.04,
+                "x": 0.01,
+                "y": 1.12,
                 "buttons": [
                     {
-                        "label": "▶ Replay",
+                        "label": "Play",
                         "method": "animate",
                         "args": [
                             None,
                             {
-                                "frame": {"duration": 250, "redraw": True},
+                                "frame": {
+                                    "duration": int(40 * slow_motion_factor),
+                                    "redraw": True,
+                                },
                                 "fromcurrent": True,
+                                "transition": {"duration": 0},
+                            },
+                        ],
+                    },
+                    {
+                        "label": "Replay",
+                        "method": "animate",
+                        "args": [
+                            [frame.name for frame in animation_frames],
+                            {
+                                "frame": {
+                                    "duration": int(40 * slow_motion_factor),
+                                    "redraw": True,
+                                },
+                                "fromcurrent": False,
                                 "transition": {"duration": 0},
                             },
                         ],
@@ -358,7 +508,44 @@ def build_trajectory_3d_figure(
                         ],
                     },
                 ],
-            }
+            },
+            {
+                "type": "dropdown",
+                "showactive": True,
+                "x": 0.99,
+                "y": 1.12,
+                "xanchor": "right",
+                "buttons": [
+                    {
+                        "label": "Bowler camera",
+                        "method": "relayout",
+                        "args": [
+                            {"scene.camera": {"eye": {"x": 0.0, "y": 0.9, "z": -2.4}}}
+                        ],
+                    },
+                    {
+                        "label": "Batsman camera",
+                        "method": "relayout",
+                        "args": [
+                            {"scene.camera": {"eye": {"x": 0.0, "y": 0.9, "z": 2.4}}}
+                        ],
+                    },
+                    {
+                        "label": "Side camera",
+                        "method": "relayout",
+                        "args": [
+                            {"scene.camera": {"eye": {"x": 2.5, "y": 0.8, "z": 0.0}}}
+                        ],
+                    },
+                    {
+                        "label": "Top camera",
+                        "method": "relayout",
+                        "args": [
+                            {"scene.camera": {"eye": {"x": 0.0, "y": 3.2, "z": 0.05}}}
+                        ],
+                    },
+                ],
+            },
         ],
     )
     return figure

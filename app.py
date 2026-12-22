@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import hashlib
+import html
 import json
 import os
 import re
 import shutil
-import uuid
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
@@ -80,90 +81,221 @@ MIN_VISIBLE_INPUT_FRAMES = 5
 NORMALIZE_CSS = """
 :root {
   color-scheme: dark;
-  --cric-navy: #071321;
-  --cric-panel: #101f30;
-  --cric-panel-soft: #14283a;
-  --cric-emerald: #12c98a;
-  --cric-cyan: #33d6e8;
-  --cric-text: #e8f1f7;
-  --cric-muted: #9db1c2;
+  --cric-navy: #07111F;
+  --cric-secondary: #0D1B2A;
+  --cric-card: #112338;
+  --cric-emerald: #00D4A0;
+  --cric-cyan: #22D3EE;
+  --cric-prediction: #FF4D67;
+  --cric-warning: #FFB020;
+  --cric-text: #F1F5F9;
+  --cric-muted: #94A3B8;
+  --cric-line: rgba(148, 163, 184, .14);
 }
 body, .gradio-container {
   background: var(--cric-navy) !important;
   color: var(--cric-text) !important;
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: Inter, "Segoe UI", ui-sans-serif, system-ui, sans-serif;
 }
-.gradio-container { max-width: 1500px !important; }
-.tabs { border-color: #203849 !important; }
+.gradio-container {
+  max-width: 1540px !important;
+  padding: 14px 22px 30px !important;
+}
+.tabs { border-color: transparent !important; }
+.tab-nav {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex !important;
+  gap: 7px;
+  padding: 8px;
+  margin: 0 0 14px;
+  overflow-x: auto;
+  background: rgba(13, 27, 42, .94);
+  border: 1px solid var(--cric-line);
+  border-radius: 15px;
+  backdrop-filter: blur(14px);
+}
 .tab-nav button {
-  color: #a9bdcb !important;
-  border-radius: 12px 12px 0 0 !important;
+  flex: 1 0 auto;
+  min-height: 40px;
+  padding: 8px 14px !important;
+  color: var(--cric-muted) !important;
+  border: 1px solid transparent !important;
+  border-radius: 10px !important;
+  font-size: .9rem !important;
   font-weight: 650 !important;
+  transition: background .18s ease, color .18s ease, border-color .18s ease;
 }
+.tab-nav button:hover { color: var(--cric-text) !important; background: #112338 !important; }
 .tab-nav button.selected {
-  color: #12c98a !important;
-  border-color: #12c98a !important;
-  background: #102334 !important;
+  color: var(--cric-emerald) !important;
+  border-color: rgba(0, 212, 160, .24) !important;
+  background: rgba(0, 212, 160, .09) !important;
 }
 .block, .panel, .form {
-  background: #0c1a29 !important;
-  border-color: #203849 !important;
-  border-radius: 16px !important;
+  background: var(--cric-secondary) !important;
+  border-color: var(--cric-line) !important;
+  border-radius: 14px !important;
 }
 .cric-header {
-  background: radial-gradient(circle at 85% 20%, #123a49 0, transparent 38%),
-              linear-gradient(125deg, #0b1c2e, #10293a);
-  border: 1px solid #1c3c4c;
-  border-radius: 22px;
-  padding: 28px 34px;
-  margin: 8px 0 20px;
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  min-height: 58px;
+  padding: 8px 4px 13px;
+  margin: 0 0 3px;
 }
-.cric-header h1 { margin: 0; color: #f2fbff; font-size: clamp(2rem, 4vw, 3.2rem); }
-.cric-header p { color: #a9c5d4; font-size: 1.08rem; margin: 8px 0 0; }
+.cric-mark {
+  width: 42px; height: 42px; flex: 0 0 42px;
+  filter: drop-shadow(0 0 12px rgba(0, 212, 160, .22));
+}
+.cric-brand h1 { margin: 0; color: var(--cric-text); font-size: 1.32rem; letter-spacing: -.025em; }
+.cric-brand p { color: var(--cric-muted); font-size: .84rem; margin: 3px 0 0; }
+.active-context {
+  margin: 0 0 14px !important;
+  padding: 9px 13px !important;
+  border: 1px solid var(--cric-line);
+  border-radius: 11px;
+  background: rgba(13, 27, 42, .78);
+  color: var(--cric-muted) !important;
+  font-size: .84rem;
+}
+.section-heading { margin: 2px 0 8px !important; color: var(--cric-text) !important; }
+.section-caption { color: var(--cric-muted) !important; font-size: .88rem; margin: 0 0 10px !important; }
 .metric-card, .content-card {
-  background: var(--cric-panel) !important;
-  border: 1px solid #203849 !important;
-  border-radius: 18px !important;
-  padding: 14px !important;
+  background: var(--cric-card) !important;
+  border: 1px solid var(--cric-line) !important;
+  border-radius: 15px !important;
+  padding: 12px !important;
 }
-.metric-card { min-height: 112px; }
-.metric-card label, .muted { color: var(--cric-muted) !important; }
+.metric-card { min-height: 86px; }
+.metric-card label, .muted { color: var(--cric-muted) !important; font-size: .78rem !important; }
 .content-card {
-  box-shadow: 0 12px 30px rgba(0, 0, 0, .18);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, .16);
 }
 .content-card h2, .content-card h3 {
-  color: #e8f1f7 !important;
-  letter-spacing: .01em;
+  color: var(--cric-text) !important;
+  letter-spacing: -.01em;
 }
-.prose a { color: #33d6e8 !important; }
+.prose a { color: var(--cric-cyan) !important; }
 input, textarea, select {
-  background: #0b1a29 !important;
-  border-color: #294356 !important;
+  background: #091725 !important;
+  border-color: var(--cric-line) !important;
+  color: var(--cric-text) !important;
 }
 button.primary {
-  background: linear-gradient(90deg, #0eaa75, #12c98a) !important;
+  background: linear-gradient(105deg, #00B987, #00D4A0) !important;
   border: 0 !important;
-  color: #04150f !important;
+  color: #041710 !important;
   font-weight: 700 !important;
+}
+.secondary { border-color: var(--cric-line) !important; }
+.status-good { color: var(--cric-emerald) !important; }
+.status-warn { color: var(--cric-warning) !important; }
+.status-muted { color: var(--cric-muted) !important; }
+.cric-readiness {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+}
+.cric-ready-item {
+  padding: 9px 11px;
+  border: 1px solid var(--cric-line);
+  border-radius: 10px;
+  background: rgba(17, 35, 56, .72);
+  font-size: .82rem;
+}
+.cric-ready-item strong { display: block; color: var(--cric-text); margin-bottom: 3px; }
+.cric-ready-item span { color: var(--cric-muted); }
+.cric-warning {
+  border-left: 3px solid var(--cric-warning);
+  background: rgba(255, 176, 32, .07);
+  color: var(--cric-text);
+  padding: 10px 12px;
+  border-radius: 8px;
 }
 .pending-pill {
   display: inline-block; border: 1px solid #456071; border-radius: 999px;
-  color: #b7c8d4; padding: 4px 10px; font-size: .82rem;
+  color: var(--cric-muted); padding: 4px 10px; font-size: .78rem;
 }
 .media-note {
-  color: #9db1c2;
-  border-left: 3px solid #12c98a;
+  color: var(--cric-muted);
+  border-left: 3px solid var(--cric-emerald);
   padding: 8px 12px;
-  background: #0c1a29;
+  background: var(--cric-secondary);
 }
 .drs-card {
-  background: #101f30; border: 1px solid #203849; border-radius: 16px;
-  padding: 18px; min-height: 132px; margin: 8px 0;
+  background: var(--cric-card); border: 1px solid var(--cric-line); border-radius: 14px;
+  padding: 14px; min-height: 96px; margin: 4px 0;
+}
+.drs-card h3 { margin: 0 0 5px; font-size: .91rem; }
+.drs-card p { margin: 0; color: var(--cric-muted); font-size: .82rem; }
+.gradio-container .wrap { gap: 10px !important; }
+.gradio-container .prose { line-height: 1.45; }
+.gradio-container label { color: var(--cric-muted) !important; }
+.gradio-container .plot-container { border: 1px solid var(--cric-line); border-radius: 12px; overflow: hidden; }
+.gradio-container .dataframe { border-radius: 10px; overflow: hidden; }
+.gradio-container input[type="range"] { accent-color: var(--cric-emerald); }
+.gradio-container button:focus-visible, .gradio-container input:focus-visible {
+  outline: 2px solid var(--cric-cyan) !important;
+  outline-offset: 2px;
 }
 @media (max-width: 760px) {
-  .cric-header { padding: 22px; }
-  .gradio-container { padding: 8px !important; }
+  .gradio-container { padding: 8px 10px 22px !important; }
+  .tab-nav button { flex: 0 0 auto; }
+  .cric-header { min-height: 48px; }
+  .metric-card { min-height: 76px; }
 }
+@media (max-width: 1366px) and (min-width: 761px) {
+  .gradio-container { padding-left: 16px !important; padding-right: 16px !important; }
+  .tab-nav button { padding-left: 10px !important; padding-right: 10px !important; }
+}
+"""
+MEDIA_SYNC_HEAD = """
+<script>
+(() => {
+  const attach = () => {
+    const video = document.querySelector("#active-video-sync video");
+    const audio = document.querySelector("#active-audio-sync audio");
+    if (!video || !audio || video.dataset.cricvisionSync) return;
+    video.dataset.cricvisionSync = "true";
+    const offsetNode = document.querySelector("#active-media-sync-offset");
+    const getOffset = () => {
+      const parsed = Number(offsetNode?.dataset.offset);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const sync = () => {
+      const audioTime = Math.max(0, video.currentTime - getOffset());
+      if (Number.isFinite(audio.duration) && Math.abs(audio.currentTime - audioTime) > 0.2) {
+        audio.currentTime = Math.min(audioTime, audio.duration);
+      }
+      const plot = document.querySelector("#active-audio-waveform .js-plotly-plot");
+      if (plot && window.Plotly && plot.layout?.shapes?.length) {
+        window.Plotly.relayout(plot, {
+          "shapes[0].x0": video.currentTime,
+          "shapes[0].x1": video.currentTime
+        });
+      }
+      const readout = document.querySelector("#active-playback-readout");
+      if (readout) readout.textContent = `Video ${video.currentTime.toFixed(2)} s`;
+    };
+    video.addEventListener("play", () => { if (audio.paused) audio.play().catch(() => {}); });
+    audio.addEventListener("play", () => { if (video.paused) video.play().catch(() => {}); });
+    video.addEventListener("pause", () => { if (!audio.paused) audio.pause(); });
+    audio.addEventListener("pause", () => { if (!video.paused) video.pause(); });
+    video.addEventListener("seeking", sync);
+    video.addEventListener("timeupdate", sync);
+    audio.addEventListener("seeking", () => {
+      if (Number.isFinite(audio.currentTime)) {
+        video.currentTime = Math.max(0, audio.currentTime + getOffset());
+      }
+    });
+  };
+  new MutationObserver(attach).observe(document.documentElement, {childList: true, subtree: true});
+  document.addEventListener("DOMContentLoaded", attach);
+})();
+</script>
 """
 
 
@@ -175,6 +307,185 @@ def resolve_project_root(project_root: str | Path | None = None) -> Path:
     """Resolve the configured workspace without requiring Colab-specific paths."""
     configured = project_root or os.environ.get("CRICVISION_PROJECT_DIR")
     return Path(configured).expanduser().resolve() if configured else Path(__file__).resolve().parent
+
+
+def _is_colab_runtime() -> bool:
+    return bool(os.environ.get("COLAB_RELEASE_TAG")) or Path("/content").is_dir()
+
+
+def _video_properties(video_path: str | Path) -> dict[str, int | float]:
+    path = Path(video_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Video file does not exist: {path.name}")
+    if path.suffix.lower() not in {".mp4", ".mov", ".avi", ".mkv", ".webm"}:
+        raise ValueError("Unsupported video format. Use MP4, MOV, AVI, MKV, or WebM.")
+    capture = cv2.VideoCapture(str(path))
+    try:
+        if not capture.isOpened():
+            raise ValueError(f"Could not open video: {path.name}")
+        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+        success, _ = capture.read()
+        if not success or frame_count < 1 or width < 2 or height < 2:
+            raise ValueError(f"Video has no decodable frames: {path.name}")
+        if not np.isfinite(fps) or fps <= 0:
+            raise ValueError(f"Video has no valid frame rate: {path.name}")
+        return {
+            "frame_count": frame_count,
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }
+    finally:
+        capture.release()
+
+
+def _read_video_frame(video_path: str | Path | None, frame_index: float) -> np.ndarray | None:
+    if not video_path:
+        return None
+    properties = _video_properties(video_path)
+    index = int(frame_index)
+    if not 0 <= index < properties["frame_count"]:
+        raise ValueError("Selected frame is outside this video's frame range.")
+    capture = cv2.VideoCapture(str(video_path))
+    try:
+        capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+        success, frame = capture.read()
+        if not success:
+            raise ValueError(f"Could not decode frame {index}.")
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    finally:
+        capture.release()
+
+
+def _frame_preview(video_path: str | Path | None, frame_index: float = 0) -> np.ndarray | None:
+    """Return one original-resolution RGB frame for preview and manual selection."""
+    try:
+        return _read_video_frame(video_path, frame_index)
+    except (FileNotFoundError, OSError, TypeError, ValueError, cv2.error):
+        return None
+
+
+def _state_with_analysis_result(
+    state: dict[str, Any],
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Add isolated experimental artifacts to the shared active-video state."""
+    updated = dict(state)
+    for source, target in (
+        ("trajectory_csv", "trajectory_path"),
+        ("metadata_json", "metadata_path"),
+        ("bounce_results", "bounce_path"),
+        ("edge_results", "edge_results_path"),
+        ("audio_waveform", "audio_waveform_path"),
+        ("audio_path", "audio_path"),
+        ("annotated_video", "annotated_video"),
+        ("output_dir", "output_dir"),
+    ):
+        value = result.get(source)
+        if value is not None:
+            updated[target] = str(value)
+    updated["analysis_ready"] = bool(updated.get("trajectory_path") and updated.get("metadata_path"))
+    updated["analysis_result"] = result
+    return updated
+
+
+def _append_tracking_anchor(
+    anchors: dict[str, list[int]],
+    frame_index: int,
+    point: tuple[float, float],
+    *,
+    width: int,
+    height: int,
+) -> dict[str, list[int]]:
+    if frame_index < 0:
+        raise ValueError("Anchor frame must be non-negative.")
+    x, y = point
+    if not np.isfinite([x, y]).all():
+        raise ValueError("Selected ball coordinates must be finite.")
+    pixel = [int(round(x)), int(round(y))]
+    if not 0 <= pixel[0] < width or not 0 <= pixel[1] < height:
+        raise ValueError("Selected ball point is outside the original video frame.")
+    updated = dict(anchors)
+    updated[str(frame_index)] = pixel
+    return updated
+
+
+def _selection_point(event: Any) -> tuple[float, float]:
+    index = getattr(event, "index", None)
+    if not isinstance(index, (list, tuple)) or len(index) < 2:
+        raise ValueError("Click a point on the frame to select the ball.")
+    return float(index[0]), float(index[1])
+
+
+def _audio_waveform_figure(
+    audio_path: str | Path | None,
+    edge_results: dict[str, Any] | None = None,
+    cursor_time_sec: float = 0.0,
+) -> go.Figure:
+    if audio_path is None or not Path(audio_path).is_file():
+        return _empty_figure("Audio unavailable for this delivery.")
+    from scipy.io import wavfile
+
+    sample_rate, samples = wavfile.read(str(audio_path))
+    values = np.asarray(samples)
+    if values.ndim == 2:
+        values = values.astype(np.float64).mean(axis=1)
+    values = values.astype(np.float64)
+    if values.size == 0 or sample_rate <= 0:
+        return _empty_figure("Audio unavailable for this delivery.")
+    peak = float(np.max(np.abs(values)))
+    if peak > 0:
+        values /= peak
+    step = max(1, int(np.ceil(values.size / 6000)))
+    offset_value = (edge_results or {}).get("audio_start_relative_to_video_sec")
+    try:
+        offset = float(offset_value) if offset_value is not None else 0.0
+    except (TypeError, ValueError):
+        offset = 0.0
+    times = np.arange(0, values.size, step, dtype=np.float64) / sample_rate + offset
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scattergl(
+            x=times,
+            y=values[::step],
+            mode="lines",
+            name="Audio waveform",
+            line={"color": "#22D3EE", "width": 1.2},
+        )
+    )
+    figure.add_shape(
+        type="line",
+        x0=float(cursor_time_sec),
+        x1=float(cursor_time_sec),
+        y0=0,
+        y1=1,
+        xref="x",
+        yref="paper",
+        line={"color": "#FF4D67", "width": 2},
+    )
+    for event in (edge_results or {}).get("spikes", []):
+        event_time = event.get("time_sec")
+        if event_time is None:
+            event_time = float(event.get("audio_time_sec", 0.0)) + offset
+        figure.add_vline(
+            x=float(event_time),
+            line={"color": "#FFB020", "dash": "dash", "width": 1.5},
+        )
+    figure.update_layout(
+        title="Selected video audio · spikes are not proof of contact",
+        xaxis_title="Video time (seconds)",
+        yaxis_title="Normalized amplitude",
+        template="plotly_dark",
+        paper_bgcolor="#0D1B2A",
+        plot_bgcolor="#0D1B2A",
+        height=300,
+        margin={"l": 42, "r": 18, "t": 48, "b": 42},
+        showlegend=False,
+    )
+    return figure
 
 
 def discover_deliveries(project_root: str | Path) -> dict[int, dict[str, Path]]:
@@ -311,24 +622,33 @@ def _read_metric_source(path: Path) -> tuple[pd.DataFrame, pd.DataFrame, str]:
 def _project_snapshot(project_root: Path) -> dict[str, Any]:
     deliveries = discover_deliveries(project_root)
     total_frames = 0
+    tracked_frames = 0
+    observed_frames = 0
     for record in deliveries.values():
         try:
-            if record["metadata"].is_file():
+            trajectory = pd.read_csv(record["trajectory"])
+        except (OSError, ValueError, pd.errors.ParserError):
+            continue
+        observed_frames += len(trajectory)
+        if "visible" in trajectory:
+            tracked_frames += int(
+                pd.to_numeric(trajectory["visible"], errors="coerce")
+                .fillna(0)
+                .eq(1)
+                .sum()
+            )
+        recorded_frames = None
+        if record["metadata"].is_file():
+            try:
                 with record["metadata"].open(encoding="utf-8") as file:
                     metadata = json.load(file)
                 recorded_frames = metadata.get("total_frames")
-                total_frames += (
-                    int(recorded_frames)
-                    if recorded_frames is not None
-                    else len(pd.read_csv(record["trajectory"]))
-                )
-            else:
-                total_frames += len(pd.read_csv(record["trajectory"]))
-        except (OSError, ValueError, TypeError, pd.errors.ParserError):
-            try:
-                total_frames += len(pd.read_csv(record["trajectory"]))
-            except (OSError, pd.errors.ParserError):
-                continue
+            except (OSError, ValueError, TypeError):
+                recorded_frames = None
+        try:
+            total_frames += int(recorded_frames) if recorded_frames is not None else len(trajectory)
+        except (TypeError, ValueError):
+            total_frames += len(trajectory)
 
     graph_dir = project_root / "outputs" / "graphs"
     real_eval_raw, real_eval, real_eval_status = _read_metric_source(
@@ -341,6 +661,14 @@ def _project_snapshot(project_root: Path) -> dict[str, Any]:
         graph_dir / "step8_synthetic_test_metrics.csv"
     )
     models = discover_models(project_root)
+    error_source = real_eval if not real_eval.empty else real_comparison
+    if error_source.empty or not error_source["ADE"].notna().any():
+        error_source = synthetic
+    valid_ade = (
+        pd.to_numeric(error_source["ADE"], errors="coerce").dropna()
+        if not error_source.empty and "ADE" in error_source
+        else pd.Series(dtype=np.float64)
+    )
     loss_images = sorted(
         path
         for folder in (graph_dir, project_root / "outputs" / "trained_models")
@@ -351,6 +679,10 @@ def _project_snapshot(project_root: Path) -> dict[str, Any]:
     return {
         "deliveries": deliveries,
         "total_frames": total_frames,
+        "average_ade": float(valid_ade.mean()) if not valid_ade.empty else None,
+        "tracking_coverage": (
+            tracked_frames / observed_frames if observed_frames else None
+        ),
         "models": models,
         "real_eval_raw": real_eval_raw,
         "real_eval": real_eval,
@@ -363,6 +695,84 @@ def _project_snapshot(project_root: Path) -> dict[str, Any]:
         "synthetic_status": synthetic_status,
         "loss_images": loss_images,
     }
+
+
+def _recent_analysis_history(project_root: Path, limit: int = 6) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    upload_root = project_root / "outputs" / "experimental_uploads"
+    if upload_root.is_dir():
+        for manifest_path in upload_root.glob("*/analysis_manifest.json"):
+            manifest, error = _read_result_json(manifest_path)
+            if manifest is None:
+                rows.append(
+                    {
+                        "Analysis": manifest_path.parent.name[:12],
+                        "Source": "Video upload",
+                        "When": manifest_path.stat().st_mtime,
+                        "Status": error or "Manifest unavailable",
+                    }
+                )
+                continue
+            source_name = Path(manifest.get("source_video", "Uploaded video")).name
+            trajectory = manifest_path.parent / "trajectory.csv"
+            status = "Processed"
+            if trajectory.is_file():
+                try:
+                    coverage = _tracking_quality(
+                        trajectory,
+                        manifest_path.parent / "metadata.json",
+                    )["coverage"]
+                    status = f"Tracking {coverage:.0%}"
+                except (OSError, ValueError):
+                    status = "Tracking summary unavailable"
+            rows.append(
+                {
+                    "Analysis": source_name,
+                    "Source": "Experimental upload",
+                    "When": manifest_path.stat().st_mtime,
+                    "Status": status,
+                }
+            )
+    dashboard_root = project_root / "outputs" / "visualizations" / "dashboard"
+    if dashboard_root.is_dir():
+        for video_path in dashboard_root.glob("delivery_*/**/*.mp4"):
+            rows.append(
+                {
+                    "Analysis": video_path.parent.parent.name.replace("_", " ").title(),
+                    "Source": "Reviewed delivery",
+                    "When": video_path.stat().st_mtime,
+                    "Status": "Prediction exported",
+                }
+            )
+    rows.sort(key=lambda row: row["When"], reverse=True)
+    result = pd.DataFrame(rows[:limit], columns=("Analysis", "Source", "When", "Status"))
+    if not result.empty:
+        result["When"] = pd.to_datetime(result["When"], unit="s").dt.strftime(
+            "%Y-%m-%d %H:%M"
+        )
+    return result
+
+
+def _readiness_items(project_root: Path, snapshot: dict[str, Any]) -> list[tuple[str, bool, str]]:
+    delivery_count = len(snapshot["deliveries"])
+    model_count = len(snapshot["models"])
+    cv_available = _find_process_video() is not None
+    return [
+        ("Reviewed deliveries", delivery_count >= len(REVIEWED_DELIVERY_IDS), f"{delivery_count}/5 indexed"),
+        ("Model checkpoints", model_count > 0, f"{model_count}/4 available"),
+        ("FFmpeg / ffprobe", shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None, "Media tools"),
+        ("CV upload pipeline", cv_available, "Automatic / manual initialization"),
+        (
+            "UltraEdge demo",
+            (project_root / "outputs" / "ultraedge" / "edge_results.json").is_file(),
+            "Saved example",
+        ),
+        (
+            "Virtual Hot Spot demo",
+            (project_root / "outputs" / "virtual_hotspot" / "virtual_hotspot.png").is_file(),
+            "RGB simulation",
+        ),
+    ]
 
 
 def _best_model(metrics: pd.DataFrame) -> tuple[str, str]:
@@ -410,14 +820,14 @@ def _empty_figure(message: str) -> go.Figure:
         xref="paper",
         yref="paper",
         showarrow=False,
-        font={"size": 16, "color": "#9db1c2"},
+        font={"size": 15, "color": "#94A3B8"},
     )
     figure.update_layout(
         template="plotly_dark",
-        paper_bgcolor="#101f30",
-        plot_bgcolor="#101f30",
-        height=420,
-        margin={"l": 35, "r": 25, "t": 45, "b": 45},
+        paper_bgcolor="#0D1B2A",
+        plot_bgcolor="#0D1B2A",
+        height=340,
+        margin={"l": 30, "r": 20, "t": 42, "b": 38},
     )
     return figure
 
@@ -436,12 +846,12 @@ def _metric_figure(metrics: pd.DataFrame, metric: str, title: str) -> go.Figure:
         color="model",
         title=f"{title} — {metric} (pixels)",
         template="plotly_dark",
-        color_discrete_sequence=["#12c98a", "#33d6e8", "#668cff", "#e7bb55", "#b57cff"],
+        color_discrete_sequence=["#00D4A0", "#22D3EE", "#FF4D67", "#FFB020", "#7C8CF8"],
     )
     figure.update_layout(
         showlegend=False,
-        paper_bgcolor="#101f30",
-        plot_bgcolor="#101f30",
+        paper_bgcolor="#0D1B2A",
+        plot_bgcolor="#0D1B2A",
         xaxis_title="Model",
         yaxis_title=f"{metric} (pixels)",
         margin={"l": 45, "r": 25, "t": 60, "b": 60},
@@ -497,9 +907,10 @@ def _loss_figure(project_root: Path) -> go.Figure:
         xaxis_title="Epoch",
         yaxis_title="Masked MSE loss",
         template="plotly_dark",
-        paper_bgcolor="#101f30",
-        plot_bgcolor="#101f30",
-        margin={"l": 45, "r": 25, "t": 60, "b": 45},
+        paper_bgcolor="#0D1B2A",
+        plot_bgcolor="#0D1B2A",
+        height=360,
+        margin={"l": 42, "r": 20, "t": 48, "b": 40},
     )
     return figure
 
@@ -543,8 +954,15 @@ def _run_video_processor(
     output_dir = Path(output_dir)
     if tracking_config is not None:
         settings_path = output_dir / "tracking.json"
-        with settings_path.open("x", encoding="utf-8") as settings_file:
-            json.dump(tracking_config, settings_file, indent=2)
+        if settings_path.is_file():
+            saved_config, error = _read_result_json(settings_path)
+            if error or saved_config != tracking_config:
+                raise FileExistsError(
+                    "Cached analysis folder contains different tracking settings."
+                )
+        else:
+            with settings_path.open("x", encoding="utf-8") as settings_file:
+                json.dump(tracking_config, settings_file, indent=2)
     return processor(
         str(video_path),
         str(output_dir),
@@ -770,24 +1188,50 @@ def _process_experimental_upload(
     if model_name != "Baseline" and model_name not in models:
         raise FileNotFoundError("No selected trained checkpoint is available.")
 
+    digest = hashlib.sha256()
+    with upload.open("rb") as uploaded_file:
+        for block in iter(lambda: uploaded_file.read(1024 * 1024), b""):
+            digest.update(block)
+    digest.update(
+        json.dumps(tracking_config, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    analysis_key = digest.hexdigest()
     output_dir = (
-        project_root
-        / "outputs"
-        / "experimental_uploads"
-        / uuid.uuid4().hex
+        project_root / "outputs" / "experimental_uploads" / analysis_key[:24]
     )
-    output_dir.mkdir(parents=True, exist_ok=False)
-    source_video = output_dir / f"input{upload.suffix.lower() or '.mp4'}"
-    shutil.copy2(upload, source_video)
-    processing_result = _run_video_processor(
-        processor,
-        source_video,
-        output_dir,
-        delivery_id=1,
-        tracking_config=tracking_config,
-    )
-    if not isinstance(processing_result, dict):
-        raise ValueError("process_video() must return a dictionary of output paths.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = output_dir / "analysis_manifest.json"
+    if manifest_path.is_file():
+        with manifest_path.open(encoding="utf-8") as manifest_file:
+            manifest = json.load(manifest_file)
+        if manifest.get("analysis_key") != analysis_key:
+            raise ValueError("Cached upload manifest does not match the selected video.")
+        source_video = Path(manifest["source_video"])
+        processing_result = manifest["processor_result"]
+    else:
+        source_video = output_dir / f"input{upload.suffix.lower() or '.mp4'}"
+        if not source_video.is_file():
+            shutil.copy2(upload, source_video)
+        processing_result = _run_video_processor(
+            processor,
+            source_video,
+            output_dir,
+            delivery_id=1,
+            tracking_config=tracking_config,
+        )
+        if not isinstance(processing_result, dict):
+            raise ValueError("process_video() must return a dictionary of output paths.")
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "analysis_key": analysis_key,
+                    "source_video": str(source_video),
+                    "processor_result": processing_result,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     trajectory_path = _resolve_result_path(
         processing_result.get("trajectory_csv"),
@@ -804,8 +1248,27 @@ def _process_experimental_upload(
     result: dict[str, Any] = {
         "status": "Experimental video processing completed.",
         "source_video": str(source_video),
+        "output_dir": str(output_dir),
         "annotated_video": str(cv_preview) if cv_preview else None,
         "download_file": str(cv_preview) if cv_preview else None,
+        "trajectory_csv": str(trajectory_path) if trajectory_path else None,
+        "metadata_json": str(metadata_path) if metadata_path else None,
+        "bounce_results": _resolve_result_path(
+            processing_result.get("bounce_results"),
+            output_dir,
+        ),
+        "edge_results": _resolve_result_path(
+            processing_result.get("edge_results"),
+            output_dir,
+        ),
+        "audio_waveform": _resolve_result_path(
+            processing_result.get("audio_waveform"),
+            output_dir,
+        ),
+        "audio_path": _resolve_result_path(
+            processing_result.get("audio_path"),
+            output_dir,
+        ),
         "bounce_message": "**Estimated bounce:** unavailable.",
         "prediction_message": "**Prediction suppressed:** trajectory CSV was not returned.",
         "coverage": None,
@@ -960,11 +1423,137 @@ def _delivery_id_from_choice(choice: str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _reviewed_active_state(
+    project_root: Path,
+    delivery_id: int | None,
+    deliveries: dict[int, dict[str, Path]],
+) -> dict[str, Any]:
+    if delivery_id is None or delivery_id not in deliveries:
+        return {
+            "mode": REVIEWED_MODE,
+            "delivery_id": None,
+            "video_path": None,
+            "trajectory_path": None,
+            "metadata_path": None,
+            "bounce_path": None,
+            "output_dir": None,
+            "analysis_ready": False,
+            "analysis_result": None,
+            "selected_frame": 0,
+        }
+    record = deliveries[delivery_id]
+    source_video = _video_for_delivery(project_root, delivery_id)
+    return {
+        "mode": REVIEWED_MODE,
+        "delivery_id": delivery_id,
+        "video_path": str(source_video),
+        "trajectory_path": str(record["trajectory"]),
+        "metadata_path": str(record["metadata"]),
+        "bounce_path": str(record["bounce"]),
+        "output_dir": str(record["directory"]),
+        "analysis_ready": record["trajectory"].is_file(),
+        "analysis_result": None,
+        "selected_frame": 0,
+    }
+
+
+def _upload_active_state(video_path: str | Path | None) -> dict[str, Any]:
+    if not video_path:
+        return {
+            "mode": EXPERIMENTAL_MODE,
+            "delivery_id": None,
+            "video_path": None,
+            "trajectory_path": None,
+            "metadata_path": None,
+            "bounce_path": None,
+            "edge_results_path": None,
+            "audio_path": None,
+            "audio_waveform_path": None,
+            "annotated_video": None,
+            "output_dir": None,
+            "analysis_ready": False,
+            "analysis_result": None,
+            "selected_frame": 0,
+        }
+    return {
+        **_upload_active_state(None),
+        "video_path": str(Path(video_path).expanduser().resolve()),
+    }
+
+
+def _active_delivery_record(state: dict[str, Any]) -> tuple[int, dict[str, Path]]:
+    delivery_id = int(state.get("delivery_id") or 1)
+    trajectory = state.get("trajectory_path")
+    metadata = state.get("metadata_path")
+    if not trajectory or not metadata:
+        raise FileNotFoundError("Analyze the active video before requesting predictions.")
+    trajectory_path = Path(trajectory)
+    metadata_path = Path(metadata)
+    if not trajectory_path.is_file() or not metadata_path.is_file():
+        raise FileNotFoundError("The active video has no completed trajectory analysis.")
+    bounce_value = state.get("bounce_path")
+    bounce_path = Path(bounce_value) if bounce_value else trajectory_path.parent / "bounce_results.json"
+    return delivery_id, {
+        "trajectory": trajectory_path,
+        "metadata": metadata_path,
+        "bounce": bounce_path,
+        "directory": Path(state.get("output_dir") or trajectory_path.parent),
+    }
+
+
+def _active_frame_range(state: dict[str, Any]) -> tuple[int, int]:
+    video_path = state.get("video_path")
+    if video_path and Path(video_path).is_file():
+        maximum = max(int(_video_properties(video_path)["frame_count"]) - 1, 0)
+        selected = int(state.get("selected_frame", 0))
+        return maximum, min(max(selected, 0), maximum)
+    try:
+        _, record = _active_delivery_record(state)
+        maximum, _ = _preferred_delivery_frame({"trajectory": record["trajectory"]})
+        return maximum, 0
+    except (FileNotFoundError, KeyError, OSError, ValueError, pd.errors.ParserError):
+        return 1, 0
+
+
+def _active_context_text(state: dict[str, Any]) -> str:
+    video_path = state.get("video_path")
+    if not video_path:
+        return "**Active video:** none selected · choose a reviewed delivery or upload a clip in Match Analysis."
+    mode = "Reviewed" if state.get("mode") == REVIEWED_MODE else "Experimental upload"
+    delivery = (
+        f"Delivery {int(state['delivery_id']):02d}"
+        if state.get("delivery_id") is not None and state.get("mode") == REVIEWED_MODE
+        else Path(video_path).name
+    )
+    readiness = "analysis ready" if state.get("analysis_ready") else "video selected · analysis pending"
+    selected_frame = state.get("selected_frame")
+    frame_text = (
+        f" · selected frame {int(selected_frame)}"
+        if isinstance(selected_frame, (int, float))
+        else ""
+    )
+    return f"**Active video:** {mode} · {delivery} · {readiness}{frame_text}"
+
+
+def _ranked_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
+    if metrics.empty:
+        return pd.DataFrame(columns=["Rank", "Model", *METRICS])
+    columns = [column for column in METRICS if column in metrics]
+    if not columns:
+        return pd.DataFrame(columns=["Rank", "Model", *METRICS])
+    ranked = metrics.groupby("model", as_index=False)[columns].mean(numeric_only=True)
+    sort_column = "ADE" if "ADE" in ranked else columns[0]
+    ranked = ranked.sort_values(sort_column, na_position="last").reset_index(drop=True)
+    ranked.insert(0, "Rank", np.arange(1, len(ranked) + 1))
+    ranked = ranked.rename(columns={"model": "Model"})
+    return ranked[["Rank", "Model", *columns]]
+
+
 def _plot_trajectory_analytics(
     forecast: dict[str, Any],
     bounce_point: tuple[float, float] | None,
     bounce_frame: int | None,
-) -> tuple[go.Figure, go.Figure, go.Figure]:
+) -> tuple[go.Figure, go.Figure, go.Figure, go.Figure]:
     input_frames = np.asarray(forecast["input_frames"])
     input_mask = np.asarray(forecast["input_mask"], dtype=bool)
     observed = np.asarray(forecast["input_coordinates"])
@@ -978,21 +1567,23 @@ def _plot_trajectory_analytics(
     if input_mask.any():
         xy.add_trace(
             go.Scatter(
-                x=observed[input_mask, 0],
-                y=observed[input_mask, 1],
+                x=np.where(input_mask, observed[:, 0], np.nan),
+                y=np.where(input_mask, observed[:, 1], np.nan),
                 mode="lines+markers",
                 name="Observed",
-                line={"color": "#12c98a", "width": 3},
+                connectgaps=False,
+                line={"color": "#00D4A0", "width": 3},
             )
         )
     if actual_mask.any():
         xy.add_trace(
             go.Scatter(
-                x=actual[actual_mask, 0],
-                y=actual[actual_mask, 1],
+                x=np.where(actual_mask, actual[:, 0], np.nan),
+                y=np.where(actual_mask, actual[:, 1], np.nan),
                 mode="lines+markers",
                 name="Actual future",
-                line={"color": "#33d6e8", "width": 3},
+                connectgaps=False,
+                line={"color": "#22D3EE", "width": 3},
             )
         )
     xy.add_trace(
@@ -1001,7 +1592,7 @@ def _plot_trajectory_analytics(
             y=predicted[:, 1],
             mode="lines+markers",
             name="Predicted future",
-            line={"color": "#ff5b66", "width": 3, "dash": "dash"},
+            line={"color": "#FF4D67", "width": 3, "dash": "dash"},
         )
     )
     if bounce_point is not None and bounce_frame is not None and origin >= bounce_frame:
@@ -1011,7 +1602,7 @@ def _plot_trajectory_analytics(
                 y=[bounce_point[1]],
                 mode="markers",
                 name="Estimated bounce",
-                marker={"color": "#ffe36e", "size": 13, "symbol": "x"},
+                marker={"color": "#FFB020", "size": 13, "symbol": "x"},
             )
         )
     xy.update_layout(
@@ -1020,8 +1611,8 @@ def _plot_trajectory_analytics(
         yaxis_title="Y (pixels)",
         yaxis={"autorange": "reversed"},
         template="plotly_dark",
-        paper_bgcolor="#101f30",
-        plot_bgcolor="#101f30",
+        paper_bgcolor="#0D1B2A",
+        plot_bgcolor="#0D1B2A",
     )
 
     x_chart = go.Figure()
@@ -1033,21 +1624,23 @@ def _plot_trajectory_analytics(
         if input_mask.any():
             chart.add_trace(
                 go.Scatter(
-                    x=input_frames[input_mask],
-                    y=observed[input_mask, coordinate_index],
+                    x=input_frames,
+                    y=np.where(input_mask, observed[:, coordinate_index], np.nan),
                     mode="lines+markers",
                     name="Observed",
-                    line={"color": "#12c98a", "width": 2},
+                    connectgaps=False,
+                    line={"color": "#00D4A0", "width": 2},
                 )
             )
         if actual_mask.any():
             chart.add_trace(
                 go.Scatter(
-                    x=future_frames[actual_mask],
-                    y=actual[actual_mask, coordinate_index],
+                    x=future_frames,
+                    y=np.where(actual_mask, actual[:, coordinate_index], np.nan),
                     mode="lines+markers",
                     name="Actual future",
-                    line={"color": "#33d6e8", "width": 2},
+                    connectgaps=False,
+                    line={"color": "#22D3EE", "width": 2},
                 )
             )
         chart.add_trace(
@@ -1056,7 +1649,7 @@ def _plot_trajectory_analytics(
                 y=predicted[:, coordinate_index],
                 mode="lines+markers",
                 name="Predicted future",
-                line={"color": "#ff5b66", "width": 2, "dash": "dash"},
+                line={"color": "#FF4D67", "width": 2, "dash": "dash"},
             )
         )
         chart.update_layout(
@@ -1064,10 +1657,31 @@ def _plot_trajectory_analytics(
             xaxis_title="Frame",
             yaxis_title=f"{axis_name} (pixels)",
             template="plotly_dark",
-            paper_bgcolor="#101f30",
-            plot_bgcolor="#101f30",
+            paper_bgcolor="#0D1B2A",
+            plot_bgcolor="#0D1B2A",
         )
-    return xy, x_chart, y_chart
+
+    error_chart = go.Figure()
+    if actual_mask.any():
+        pixel_errors = np.linalg.norm(actual - predicted, axis=1)
+        error_chart.add_trace(
+            go.Scatter(
+                x=future_frames[actual_mask],
+                y=pixel_errors[actual_mask],
+                mode="lines+markers",
+                name="Prediction error",
+                line={"color": "#FFB020", "width": 2},
+            )
+        )
+    error_chart.update_layout(
+        title="Prediction error by future frame",
+        xaxis_title="Frame",
+        yaxis_title="Euclidean error (pixels)",
+        template="plotly_dark",
+        paper_bgcolor="#0D1B2A",
+        plot_bgcolor="#0D1B2A",
+    )
+    return xy, x_chart, y_chart, error_chart
 
 
 def _selected_forecast(
@@ -1235,9 +1849,11 @@ def _video_fallback_html(
 def _ultraedge_view(
     project_root: Path,
     media: MediaCache | None = None,
+    *,
+    folder: Path | None = None,
 ) -> tuple[Any, Any, Any, Any, str, str]:
     media = media or MediaCache(project_root)
-    folder = project_root / "outputs" / "ultraedge"
+    folder = folder or project_root / "outputs" / "ultraedge"
     audio = folder / "original_audio.wav"
     waveform = folder / "audio_waveform.png"
     spikes = folder / "spike_detection.png"
@@ -1252,6 +1868,22 @@ def _ultraedge_view(
         status_parts.append(json_error)
     else:
         status_parts.append("Loaded edge_results.json.")
+    if result is not None and isinstance(result.get("spikes"), list):
+        events = [
+            event for event in result["spikes"]
+            if isinstance(event, dict)
+        ]
+        result = dict(result)
+        result.setdefault("audio_spike_detected", bool(events))
+        if events:
+            event = events[0]
+            result.setdefault(
+                "audio_spike_time_sec",
+                event.get("time_sec", event.get("audio_time_sec")),
+            )
+            result.setdefault("audio_spike_frame", event.get("frame"))
+        result.setdefault("synchronization_verified", False)
+        result.setdefault("contact_status", "Inconclusive audio spike analysis")
     staged_audio = None
     if audio.is_file():
         try:
@@ -1318,6 +1950,123 @@ def _ultraedge_view(
         "  \n".join(status_parts),
         timing_message,
     )
+
+
+def _active_video_output_dir(project_root: Path, video_path: str | Path) -> Path:
+    """Create stable, isolated output storage keyed by the selected video bytes."""
+    digest = hashlib.sha256()
+    with Path(video_path).open("rb") as video_file:
+        for block in iter(lambda: video_file.read(1024 * 1024), b""):
+            digest.update(block)
+    return project_root / "outputs" / "active_video_demos" / digest.hexdigest()[:24]
+
+
+def _edge_event_figure(result: dict[str, Any] | None) -> go.Figure:
+    figure = go.Figure()
+    events = result.get("spikes", []) if result else []
+    usable = [
+        event for event in events
+        if isinstance(event, dict)
+        and isinstance(event.get("audio_time_sec"), (int, float))
+        and np.isfinite(event["audio_time_sec"])
+    ]
+    if usable:
+        figure.add_trace(
+            go.Scatter(
+                x=[event["audio_time_sec"] for event in usable],
+                y=[event.get("rms") for event in usable],
+                mode="markers",
+                name="Detected audio spikes",
+                marker={"color": "#FFB020", "size": 11},
+                text=[f"Frame: {event.get('frame', 'unavailable')}" for event in usable],
+                hovertemplate="%{text}<br>Audio time: %{x:.3f}s<extra></extra>",
+            )
+        )
+    else:
+        figure.add_annotation(
+            text="No audio spike events are available",
+            x=0.5,
+            y=0.5,
+            xref="paper",
+            yref="paper",
+            showarrow=False,
+            font={"color": "#94A3B8"},
+        )
+    figure.update_layout(
+        title="Experimental audio-spike events — not confirmed contact",
+        xaxis_title="Audio time (seconds)",
+        yaxis_title="RMS peak amplitude",
+        template="plotly_dark",
+        paper_bgcolor="#0D1B2A",
+        plot_bgcolor="#0D1B2A",
+        shapes=[
+            {
+                "type": "line",
+                "x0": 0,
+                "x1": 0,
+                "y0": 0,
+                "y1": 1,
+                "yref": "paper",
+                "line": {"color": "#22D3EE", "width": 2, "dash": "dot"},
+            }
+        ],
+    )
+    return figure
+
+
+def _audio_sync_offset_html(result: dict[str, Any] | None) -> str:
+    raw_offset = result.get("audio_start_relative_to_video_sec") if result else None
+    try:
+        offset = float(raw_offset)
+    except (TypeError, ValueError):
+        offset = 0.0
+    if not np.isfinite(offset):
+        offset = 0.0
+    return (
+        '<span id="active-media-sync-offset" '
+        f'data-offset="{offset:.6f}"></span>'
+    )
+
+
+def _analyze_active_video_audio(
+    project_root: Path,
+    state: dict[str, Any],
+    media: MediaCache,
+) -> tuple[Any, Any, go.Figure, Any, str, str, dict[str, Any]]:
+    video_path = state.get("video_path")
+    if not video_path or not Path(video_path).is_file():
+        raise FileNotFoundError("Select an active video in Match Analysis first.")
+    properties = _video_properties(video_path)
+    output_dir = _active_video_output_dir(project_root, video_path) / "ultraedge"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    from src.computer_vision.edge_detection import analyze
+
+    frame_times = np.arange(int(properties["frame_count"]), dtype=np.float64) / float(
+        properties["fps"]
+    )
+    analyze(Path(video_path), output_dir, frame_times, 0.0)
+    audio, waveform, spikes, result, status, timing = _ultraedge_view(
+        project_root,
+        media,
+        folder=output_dir,
+    )
+    if result is None and not (output_dir / "original_audio.wav").is_file():
+        status += "\nNo audio stream was detected in the active video."
+    status += (
+        "\n\nAnalysis uses signal-processing thresholds only; audio spikes do not "
+        "establish ball contact."
+    )
+    updated_state = dict(state)
+    updated_state["edge_results_path"] = (
+        str(output_dir / "edge_results.json")
+        if (output_dir / "edge_results.json").is_file()
+        else None
+    )
+    updated_state["audio_path"] = str(output_dir / "original_audio.wav") if audio else None
+    updated_state["audio_waveform_path"] = (
+        str(output_dir / "audio_waveform.png") if waveform else None
+    )
+    return audio, waveform, _edge_event_figure(result), result, status, timing, updated_state
 
 
 def _path_from_result(
@@ -1457,7 +2206,7 @@ def _hotspot_view(
     )
     staged_highlighted = _stage_image_for_display(
         media,
-        highlighted if highlighted.is_file() else None,
+        highlighted if highlighted.is_file() and not used_combined_fallback else None,
         "virtual_hotspot.png",
         status_parts,
     )
@@ -1473,11 +2222,14 @@ def _hotspot_view(
             "Original frame unavailable. Provide a reference image or configure "
             "CRICVISION_HOTSPOT_VIDEO for the separate match video."
         )
-    status_parts.append(
-        "Highlighted image available."
-        if staged_highlighted is not None
-        else "virtual_hotspot.png not found."
-    )
+    if staged_highlighted is not None:
+        status_parts.append("Separate highlighted image available.")
+    elif used_combined_fallback:
+        status_parts.append(
+            "The combined comparison contains the highlighted view and is displayed once."
+        )
+    else:
+        status_parts.append("virtual_hotspot.png not found.")
     return (
         staged_original,
         staged_highlighted,
@@ -1532,7 +2284,13 @@ def build_dashboard(
         if best_source == "synthetic results"
         else real_source
     )
-    initial_delivery = delivery_choices[0][1] if delivery_choices else None
+    initial_delivery = (
+        reviewed_delivery_choices[0][1]
+        if reviewed_delivery_choices
+        else delivery_choices[0][1]
+        if delivery_choices
+        else None
+    )
     initial_reviewed_delivery = (
         reviewed_delivery_choices[0][1] if reviewed_delivery_choices else None
     )
@@ -1564,11 +2322,33 @@ def build_dashboard(
         if image is not None:
             loss_gallery.append((image, path.name))
     processor = process_video_func
+    initial_active_state = (
+        _reviewed_active_state(
+            root,
+            _delivery_id_from_choice(initial_reviewed_delivery),
+            reviewed_deliveries,
+        )
+        if initial_reviewed_delivery
+        else _upload_active_state(None)
+    )
 
     with gr.Blocks(title="CricVision AI") as app:
         gr.HTML(
-            '<div class="cric-header"><h1>CricVision AI</h1>'
-            "<p>Intelligent Cricket Analytics and DRS Simulation</p></div>"
+            '<div class="cric-header"><svg class="cric-mark" viewBox="0 0 48 48" '
+            'aria-hidden="true"><circle cx="24" cy="24" r="20" fill="#00D4A0"/>'
+            '<path d="M12 30c8-1 16-9 18-17M17 37c8-1 16-9 18-17" '
+            'fill="none" stroke="#07111F" stroke-width="2.5" stroke-linecap="round"/>'
+            '<circle cx="30" cy="16" r="4" fill="#22D3EE"/></svg>'
+            '<div class="cric-brand"><h1>CricVision AI</h1>'
+            "<p>Intelligent Cricket Analytics and DRS Simulation</p></div></div>"
+        )
+        active_video_state = gr.State(initial_active_state)
+        active_context = gr.Markdown(
+            value=_active_context_text(initial_active_state),
+            elem_classes=["active-context"],
+        )
+        active_sync_offset = gr.HTML(
+            '<span id="active-media-sync-offset" data-offset="0"></span>'
         )
         with gr.Tabs():
             with gr.Tab("Dashboard"):
@@ -1597,6 +2377,26 @@ def build_dashboard(
                         interactive=False,
                         elem_classes=["metric-card"],
                     )
+                    gr.Number(
+                        value=(
+                            round(snapshot["average_ade"], 2)
+                            if snapshot["average_ade"] is not None
+                            else None
+                        ),
+                        label="Mean ADE (px)",
+                        interactive=False,
+                        elem_classes=["metric-card"],
+                    )
+                    gr.Number(
+                        value=(
+                            round(snapshot["tracking_coverage"] * 100, 1)
+                            if snapshot["tracking_coverage"] is not None
+                            else None
+                        ),
+                        label="Reviewed visibility (%)",
+                        interactive=False,
+                        elem_classes=["metric-card"],
+                    )
                 with gr.Row():
                     gr.Plot(
                         value=_metric_figure(
@@ -1617,8 +2417,27 @@ def build_dashboard(
                         f"{', '.join(model_choices) if model_choices else 'None found'}",
                         elem_classes=["content-card"],
                     )
+                with gr.Row():
+                    gr.Dataframe(
+                        value=_ranked_metrics(real_source),
+                        label="Model leaderboard — lower ADE is better",
+                        interactive=False,
+                    )
+                    gr.Dataframe(
+                        value=pd.DataFrame(
+                            _readiness_items(root, snapshot),
+                            columns=("System", "Ready", "Details"),
+                        ),
+                        label="Local runtime readiness",
+                        interactive=False,
+                    )
+                gr.Dataframe(
+                    value=_recent_analysis_history(root),
+                    label="Recent analysis history",
+                    interactive=False,
+                )
 
-            with gr.Tab("Video Analysis"):
+            with gr.Tab("Match Analysis"):
                 gr.Markdown(
                     "Reviewed deliveries are the default and remain unchanged. New "
                     "uploads run in an isolated experimental folder."
@@ -1655,6 +2474,29 @@ def build_dashboard(
                     ),
                     visible=False,
                 )
+                with gr.Accordion(
+                    "Frame selection and semi-automatic ball anchors",
+                    open=False,
+                ):
+                    analysis_frame = gr.Slider(
+                        minimum=0,
+                        maximum=_max_delivery_frame(deliveries),
+                        value=0,
+                        step=1,
+                        label="Selected video frame",
+                    )
+                    frame_preview = gr.Image(
+                        label="Click the ball to add an anchor",
+                        type="numpy",
+                        interactive=False,
+                        elem_id="manual-ball-anchor-frame",
+                    )
+                    anchor_state = gr.State({})
+                    anchor_status = gr.Markdown(
+                        "Semi-automatic initialization uses manually selected "
+                        "original-pixel ball points on consecutive frames."
+                    )
+                    clear_anchors = gr.Button("Clear manual anchors", variant="secondary")
                 with gr.Row():
                     video_model = gr.Dropdown(
                         choices=video_model_choices,
@@ -1672,7 +2514,10 @@ def build_dashboard(
                 analyze_button = gr.Button("Analyze delivery", variant="primary")
                 analysis_status = gr.Markdown()
                 with gr.Row():
-                    original_video = gr.Video(label="Original video")
+                    original_video = gr.Video(
+                        label="Original video",
+                        elem_id="active-video-sync",
+                    )
                     annotated_video = gr.Video(label="Annotated prediction video")
                 with gr.Accordion(
                     "Embedded playback fallback for private proxy sessions",
@@ -1723,6 +2568,191 @@ def build_dashboard(
                     outputs=[tracking_config],
                 )
 
+                def active_source_for_controls(
+                    mode: str,
+                    delivery_choice: str | None,
+                    upload_path: str | None,
+                ) -> Path | None:
+                    if mode == EXPERIMENTAL_MODE:
+                        return Path(upload_path) if upload_path else None
+                    delivery_id = _delivery_id_from_choice(delivery_choice)
+                    if delivery_id not in reviewed_deliveries:
+                        return None
+                    return _video_for_delivery(root, delivery_id)
+
+                def update_reviewed_active(delivery_choice: str | None):
+                    delivery_id = _delivery_id_from_choice(delivery_choice)
+                    state = _reviewed_active_state(
+                        root,
+                        delivery_id,
+                        reviewed_deliveries,
+                    )
+                    maximum, _ = _active_frame_range(state)
+                    preview = _frame_preview(state.get("video_path"), 0)
+                    staged_video = (
+                        media_cache.video(state["video_path"])
+                        if state.get("video_path") and Path(state["video_path"]).is_file()
+                        else None
+                    )
+                    return (
+                        state,
+                        _active_context_text(state),
+                        gr.update(minimum=0, maximum=max(maximum, 1), value=0, step=1),
+                        preview,
+                        {},
+                        "",
+                        "Manual anchors cleared. Select the ball in two consecutive frames.",
+                        str(staged_video) if staged_video else None,
+                        _video_fallback_html(staged_video, None),
+                    )
+
+                def update_upload_active(upload_path: str | None):
+                    state = _upload_active_state(upload_path)
+                    try:
+                        maximum = int(_video_properties(upload_path)["frame_count"]) - 1 if upload_path else 1
+                    except (FileNotFoundError, OSError, TypeError, ValueError):
+                        maximum = 1
+                    preview = _frame_preview(upload_path, 0)
+                    try:
+                        staged_video = media_cache.video(upload_path)
+                    except (FileNotFoundError, MediaError, OSError):
+                        staged_video = None
+                    return (
+                        state,
+                        _active_context_text(state),
+                        gr.update(minimum=0, maximum=max(maximum, 1), value=0, step=1),
+                        preview,
+                        {},
+                        "",
+                        "Upload selected. Select the ball in two consecutive frames.",
+                        str(staged_video) if staged_video else None,
+                        _video_fallback_html(staged_video, None),
+                    )
+
+                def update_frame_preview(
+                    mode: str,
+                    delivery_choice: str | None,
+                    upload_path: str | None,
+                    frame_index: float,
+                    state: dict[str, Any],
+                ):
+                    source = active_source_for_controls(mode, delivery_choice, upload_path)
+                    updated_state = dict(state)
+                    updated_state["selected_frame"] = int(frame_index)
+                    return (
+                        _frame_preview(source, frame_index),
+                        updated_state,
+                        _active_context_text(updated_state),
+                    )
+
+                def add_manual_anchor(
+                    mode: str,
+                    delivery_choice: str | None,
+                    upload_path: str | None,
+                    frame_index: float,
+                    anchors: dict[str, list[int]] | None,
+                    event: gr.SelectData,
+                ):
+                    source = active_source_for_controls(mode, delivery_choice, upload_path)
+                    if source is None or not source.is_file():
+                        return anchors or {}, "", "Select or upload a valid video first."
+                    try:
+                        properties = _video_properties(source)
+                        point = _selection_point(event)
+                        updated = _append_tracking_anchor(
+                            anchors or {},
+                            int(frame_index),
+                            point,
+                            width=int(properties["width"]),
+                            height=int(properties["height"]),
+                        )
+                    except (OSError, TypeError, ValueError) as error:
+                        return anchors or {}, "", f"Could not add anchor: {error}"
+                    settings = json.dumps(
+                        {"color": "auto", "anchors": updated},
+                        indent=2,
+                    )
+                    frames = ", ".join(sorted(updated, key=int))
+                    return (
+                        updated,
+                        settings,
+                        f"Added ball anchor at frame {int(frame_index)}. "
+                        f"Selected anchor frames: {frames}. The CV pipeline will "
+                        "validate that at least two are consecutive.",
+                    )
+
+                reviewed_delivery.input(
+                    update_reviewed_active,
+                    inputs=[reviewed_delivery],
+                    outputs=[
+                        active_video_state,
+                        active_context,
+                        analysis_frame,
+                        frame_preview,
+                        anchor_state,
+                        tracking_config,
+                        anchor_status,
+                        original_video,
+                        video_inline_fallback,
+                    ],
+                )
+                app.load(
+                    update_reviewed_active,
+                    inputs=[reviewed_delivery],
+                    outputs=[
+                        active_video_state,
+                        active_context,
+                        analysis_frame,
+                        frame_preview,
+                        anchor_state,
+                        tracking_config,
+                        anchor_status,
+                        original_video,
+                        video_inline_fallback,
+                    ],
+                )
+                upload_input.change(
+                    update_upload_active,
+                    inputs=[upload_input],
+                    outputs=[
+                        active_video_state,
+                        active_context,
+                        analysis_frame,
+                        frame_preview,
+                        anchor_state,
+                        tracking_config,
+                        anchor_status,
+                        original_video,
+                        video_inline_fallback,
+                    ],
+                )
+                analysis_frame.change(
+                    update_frame_preview,
+                    inputs=[
+                        analysis_mode,
+                        reviewed_delivery,
+                        upload_input,
+                        analysis_frame,
+                        active_video_state,
+                    ],
+                    outputs=[frame_preview, active_video_state, active_context],
+                )
+                frame_preview.select(
+                    add_manual_anchor,
+                    inputs=[
+                        analysis_mode,
+                        reviewed_delivery,
+                        upload_input,
+                        analysis_frame,
+                        anchor_state,
+                    ],
+                    outputs=[anchor_state, tracking_config, anchor_status],
+                )
+                clear_anchors.click(
+                    lambda: ({}, "", "Manual anchors cleared."),
+                    outputs=[anchor_state, tracking_config, anchor_status],
+                )
+
                 def analyze_delivery(
                     mode: str,
                     delivery_choice: str | None,
@@ -1744,6 +2774,7 @@ def build_dashboard(
                             video_processor = processor or _find_process_video()
                             if video_processor is None:
                                 source_display = media_cache.video(upload_path)
+                                active_state = _upload_active_state(upload_path)
                                 return (
                                     "**Experimental processing unavailable:** Bilal's "
                                     "`process_video()` integration could not be imported.",
@@ -1755,6 +2786,8 @@ def build_dashboard(
                                     "**Prediction suppressed:** tracking did not run.",
                                     None,
                                     "No experimental output was created.",
+                                    active_state,
+                                    _active_context_text(active_state),
                                 )
                             config = (
                                 _validate_tracking_config(tracking_settings)
@@ -1774,6 +2807,10 @@ def build_dashboard(
                             annotated_display = media_cache.video(
                                 result["annotated_video"]
                             )
+                            active_state = _state_with_analysis_result(
+                                _upload_active_state(result["source_video"]),
+                                result,
+                            )
                             return (
                                 result["status"],
                                 str(source_display) if source_display else None,
@@ -1784,6 +2821,8 @@ def build_dashboard(
                                 result["prediction_message"],
                                 result["coverage"],
                                 result["tracking_details"],
+                                active_state,
+                                _active_context_text(active_state),
                             )
                         if mode != REVIEWED_MODE:
                             raise ValueError("Select a supported analysis mode.")
@@ -1862,6 +2901,18 @@ def build_dashboard(
                         annotated_display = media_cache.video(
                             artifacts["annotated_video"]
                         )
+                        active_state = _reviewed_active_state(
+                            root,
+                            delivery_id,
+                            reviewed_deliveries,
+                        )
+                        active_state["analysis_ready"] = True
+                        active_state["annotated_video"] = str(artifacts["annotated_video"])
+                        active_state["analysis_result"] = {
+                            "model": model_name,
+                            "origin_frame": artifacts["origin_frame"],
+                            "prediction_error_px": forecast["prediction_error_px"],
+                        }
                         return (
                             f"Reviewed delivery complete — Delivery {delivery_id:02d}, "
                             f"forecast origin {artifacts['origin_frame']}.",
@@ -1873,6 +2924,8 @@ def build_dashboard(
                             error_text,
                             None,
                             "Reviewed trajectory reused unchanged; no tracking rerun.",
+                            active_state,
+                            _active_context_text(active_state),
                         )
                     except (
                         FileNotFoundError,
@@ -1894,6 +2947,14 @@ def build_dashboard(
                             original = media_cache.video(original_path)
                         except (OSError, MediaError):
                             original = None
+                        if mode == EXPERIMENTAL_MODE:
+                            active_state = _upload_active_state(upload_path)
+                        else:
+                            active_state = _reviewed_active_state(
+                                root,
+                                _delivery_id_from_choice(delivery_choice),
+                                reviewed_deliveries,
+                            )
                         return (
                             f"**Analysis unavailable:** {error}",
                             str(original) if original else None,
@@ -1904,6 +2965,8 @@ def build_dashboard(
                             "**Prediction unavailable.**",
                             None,
                             "Tracking details unavailable.",
+                            active_state,
+                            _active_context_text(active_state),
                         )
 
                 analyze_button.click(
@@ -1927,387 +2990,302 @@ def build_dashboard(
                         error_output,
                         tracking_coverage,
                         tracking_details,
+                        active_video_state,
+                        active_context,
                     ],
                 )
 
-            with gr.Tab("Model Comparison"):
-                with gr.Row():
-                    metric_dataset = gr.Dropdown(
-                        choices=list(metric_sources),
-                        value="Real aggregate",
-                        label="Evaluation dataset",
-                    )
-                    metric_name = gr.Dropdown(
-                        choices=list(METRICS),
-                        value="ADE",
-                        label="Metric",
-                    )
-                comparison_plot = gr.Plot(
-                    value=_metric_figure(real_source, "ADE", "Real model comparison"),
-                    label="Interactive model comparison",
-                )
-
-                def update_metrics(dataset: str, metric: str):
-                    return _metric_figure(
-                        metric_sources.get(dataset, EMPTY_METRICS),
-                        metric,
-                        dataset,
-                    )
-
-                metric_dataset.change(
-                    update_metrics,
-                    inputs=[metric_dataset, metric_name],
-                    outputs=[comparison_plot],
-                )
-                metric_name.change(
-                    update_metrics,
-                    inputs=[metric_dataset, metric_name],
-                    outputs=[comparison_plot],
-                )
-                gr.Markdown("### Real evaluation results — per delivery")
-                gr.Dataframe(
-                    value=snapshot["real_eval_raw"],
-                    label=snapshot["real_eval_status"] or "real_evaluation_results.csv",
-                    interactive=False,
-                )
-                gr.Markdown("### Real evaluation results — model comparison")
-                gr.Dataframe(
-                    value=snapshot["real_comparison_raw"],
-                    label=snapshot["real_comparison_status"] or "real_model_comparison.csv",
-                    interactive=False,
-                )
-                gr.Markdown("### Synthetic test results")
-                gr.Dataframe(
-                    value=snapshot["synthetic_raw"],
-                    label=snapshot["synthetic_status"] or "step8_synthetic_test_metrics.csv",
-                    interactive=False,
-                )
-                gr.Plot(value=_loss_figure(root), label="Training loss histories")
-                gr.Gallery(
-                    value=loss_gallery,
-                    label="Saved training loss graphs",
-                    columns=3,
-                    height=320,
-                    type="pil",
-                )
-                if loss_image_issues:
-                    gr.Markdown(
-                        "**Some saved loss images could not be decoded:**\n"
-                        + "\n".join(f"- {issue}" for issue in loss_image_issues)
-                    )
-
-            with gr.Tab("Trajectory Analytics"):
-                with gr.Row():
-                    analytics_delivery = gr.Dropdown(
-                        choices=delivery_choices,
-                        value=initial_delivery,
-                        label="Delivery",
-                    )
-                    analytics_model = gr.Dropdown(
-                        choices=model_choices,
-                        value=initial_model,
-                        label="Prediction model",
-                    )
-                    analytics_frame = gr.Slider(
-                        minimum=0,
-                        maximum=_max_delivery_frame(deliveries),
-                        value=initial_frame,
-                        step=1,
-                        label="Forecast origin frame",
-                    )
-                analytics_button = gr.Button(
-                    "Reload trajectory analytics",
-                    variant="secondary",
-                )
-                analytics_status = gr.Markdown()
-                trajectory_plot = gr.Plot(label="Actual versus predicted trajectory")
-                with gr.Row():
-                    x_plot = gr.Plot(label="X coordinate")
-                    y_plot = gr.Plot(label="Y coordinate")
-                attention_image = gr.Image(
-                    label="Attention heatmap",
-                    type="pil",
-                )
-
-                def update_frame_range(delivery_choice: str | None):
-                    delivery_id = _delivery_id_from_choice(delivery_choice)
-                    if delivery_id not in deliveries:
-                        return gr.update(minimum=0, maximum=1, value=0, step=1)
-                    maximum, preferred = _preferred_delivery_frame(
-                        deliveries[delivery_id]
-                    )
-                    return gr.update(
-                        minimum=0,
-                        maximum=max(maximum, 1),
-                        value=preferred,
-                        step=1,
-                    )
-
-                def show_analytics(
-                    delivery_choice: str | None,
-                    frame_value: float,
-                    model_name: str | None,
-                ):
-                    try:
-                        delivery_id = _delivery_id_from_choice(delivery_choice)
-                        if delivery_id not in deliveries:
-                            raise FileNotFoundError("No processed delivery is selected.")
-                        if model_name not in models:
-                            raise FileNotFoundError("No selected trained model is available.")
-                        selected = _selected_forecast(
-                            root,
-                            deliveries,
-                            models,
-                            delivery_id,
-                            model_name,
-                            frame_value,
-                        )
-                        width = selected["width"]
-                        height = selected["height"]
-                        origin = selected["origin"]
-                        selected_forecast = selected["forecast"]
-                        model = selected["model"]
-                        xy, x_chart, y_chart = _plot_trajectory_analytics(
-                            selected_forecast,
-                            selected["bounce_point"],
-                            selected["bounce_frame"],
-                        )
-                        attention_file = None
-                        attention_message = "Attention map unavailable for this model."
-                        if model_name in {"Attention-LSTM", "Transformer"}:
-                            mask = np.asarray(selected_forecast["input_mask"], dtype=bool)
-                            coordinates = np.asarray(
-                                selected_forecast["input_coordinates"],
-                                dtype=np.float32,
+            with gr.Tab("AI Laboratory"):
+                with gr.Tabs():
+                    with gr.Tab("Model Performance"):
+                        with gr.Row():
+                            metric_dataset = gr.Dropdown(
+                                choices=list(metric_sources),
+                                value="Real aggregate",
+                                label="Evaluation dataset",
                             )
-                            normalized = np.zeros_like(coordinates)
-                            normalized[mask] = coordinates[mask] / np.asarray(
-                                [width - 1, height - 1],
-                                dtype=np.float32,
+                            metric_name = gr.Dropdown(
+                                choices=list(METRICS),
+                                value="ADE",
+                                label="Metric",
                             )
-                            predict_normalized_batch(
-                                model,
-                                normalized[None, ...],
-                                mask[None, ...],
+                        comparison_plot = gr.Plot(
+                            value=_metric_figure(real_source, "ADE", "Real model comparison"),
+                            label="Interactive model comparison",
+                        )
+
+                        def update_metrics(dataset: str, metric: str):
+                            return _metric_figure(
+                                metric_sources.get(dataset, EMPTY_METRICS),
+                                metric,
+                                dataset,
                             )
-                            weights = getattr(model, "attention_weights", None)
-                            if weights is not None:
-                                from src.prediction.evaluate import plot_attention_heatmap
 
-                                attention_path = (
-                                    root
-                                    / "outputs"
-                                    / "visualizations"
-                                    / "dashboard"
-                                    / f"delivery_{delivery_id:02d}_{_normalize_key(model_name)}_attention.png"
-                                )
-                                attention_file = plot_attention_heatmap(
-                                    weights,
-                                    attention_path,
-                                    sample_index=0,
-                                    layer=0,
-                                    head=0,
-                                )
-                                attention_message = "Attention heatmap generated from the selected input window."
-                        attention_image_value = (
-                            media_cache.image(attention_file)
-                            if attention_file is not None
-                            else None
+                        metric_dataset.change(
+                            update_metrics,
+                            inputs=[metric_dataset, metric_name],
+                            outputs=[comparison_plot],
                         )
-                        error = selected_forecast["prediction_error_px"]
-                        error_message = (
-                            f"Using origin frame {origin}. Pixel-space ADE: "
-                            f"{error:.2f} px."
-                            if error is not None
-                            else f"Using origin frame {origin}. No visible future targets for ADE."
+                        metric_name.change(
+                            update_metrics,
+                            inputs=[metric_dataset, metric_name],
+                            outputs=[comparison_plot],
                         )
-                        return (
-                            error_message + " " + attention_message,
-                            xy,
-                            x_chart,
-                            y_chart,
-                            attention_image_value,
+                        gr.Markdown("### Real evaluation results — per delivery")
+                        gr.Dataframe(
+                            value=snapshot["real_eval_raw"],
+                            label=snapshot["real_eval_status"] or "real_evaluation_results.csv",
+                            interactive=False,
                         )
-                    except (
-                        FileNotFoundError,
-                        KeyError,
-                        OSError,
-                        TypeError,
-                        ValueError,
-                        RuntimeError,
-                    ) as error:
-                        blank = _empty_figure(str(error))
-                        return f"**Analytics unavailable:** {error}", blank, blank, blank, None
-
-                def load_selected_delivery_analytics(
-                    delivery_choice: str | None,
-                    model_name: str | None,
-                ):
-                    slider_update = update_frame_range(delivery_choice)
-                    frame_value = slider_update.get("value", 0)
-                    outputs = show_analytics(
-                        delivery_choice,
-                        frame_value,
-                        model_name,
-                    )
-                    return slider_update, *outputs
-
-                analytics_delivery.change(
-                    load_selected_delivery_analytics,
-                    inputs=[analytics_delivery, analytics_model],
-                    outputs=[
-                        analytics_frame,
-                        analytics_status,
-                        trajectory_plot,
-                        x_plot,
-                        y_plot,
-                        attention_image,
-                    ],
-                )
-                app.load(
-                    load_selected_delivery_analytics,
-                    inputs=[analytics_delivery, analytics_model],
-                    outputs=[
-                        analytics_frame,
-                        analytics_status,
-                        trajectory_plot,
-                        x_plot,
-                        y_plot,
-                        attention_image,
-                    ],
-                )
-                analytics_frame.change(
-                    show_analytics,
-                    inputs=[analytics_delivery, analytics_frame, analytics_model],
-                    outputs=[
-                        analytics_status,
-                        trajectory_plot,
-                        x_plot,
-                        y_plot,
-                        attention_image,
-                    ],
-                )
-                analytics_model.change(
-                    show_analytics,
-                    inputs=[analytics_delivery, analytics_frame, analytics_model],
-                    outputs=[
-                        analytics_status,
-                        trajectory_plot,
-                        x_plot,
-                        y_plot,
-                        attention_image,
-                    ],
-                )
-                analytics_button.click(
-                    show_analytics,
-                    inputs=[analytics_delivery, analytics_frame, analytics_model],
-                    outputs=[
-                        analytics_status,
-                        trajectory_plot,
-                        x_plot,
-                        y_plot,
-                        attention_image,
-                    ],
-                )
-
-            with gr.Tab("DRS Simulation"):
-                gr.Markdown(
-                    "These demonstrations are separate from validated model metrics. "
-                    "Saved UltraEdge and Virtual Hot Spot outputs are displayed as "
-                    "provided; neither confirms contact or a review outcome."
-                )
-                ultraedge_initial = _ultraedge_view(root, media_cache)
-                gr.Markdown("## UltraEdge — saved audio analysis")
-                ultraedge_refresh = gr.Button("Refresh DRS demonstration files")
-                with gr.Row():
-                    ultraedge_audio = gr.Audio(
-                        value=ultraedge_initial[0],
-                        type="filepath",
-                        label="Original audio",
-                        interactive=False,
-                    )
-                    with gr.Column():
-                        ultraedge_waveform = gr.Image(
-                            value=ultraedge_initial[1],
+                        gr.Markdown("### Real evaluation results — model comparison")
+                        gr.Dataframe(
+                            value=snapshot["real_comparison_raw"],
+                            label=snapshot["real_comparison_status"] or "real_model_comparison.csv",
+                            interactive=False,
+                        )
+                        gr.Markdown("### Synthetic test results")
+                        gr.Dataframe(
+                            value=snapshot["synthetic_raw"],
+                            label=snapshot["synthetic_status"] or "step8_synthetic_test_metrics.csv",
+                            interactive=False,
+                        )
+                        gr.Plot(value=_loss_figure(root), label="Training loss histories")
+                        gr.Gallery(
+                            value=loss_gallery,
+                            label="Saved training loss graphs",
+                            columns=3,
+                            height=320,
                             type="pil",
-                            label="Audio waveform",
                         )
-                        ultraedge_spikes = gr.Image(
-                            value=ultraedge_initial[2],
+                        if loss_image_issues:
+                            gr.Markdown(
+                                "**Some saved loss images could not be decoded:**\n"
+                                + "\n".join(f"- {issue}" for issue in loss_image_issues)
+                            )
+
+                    with gr.Tab("Trajectory Analytics"):
+                        with gr.Row():
+                            analytics_delivery = gr.Dropdown(
+                                choices=reviewed_delivery_choices,
+                                value=initial_delivery,
+                                label="Delivery",
+                            )
+                            analytics_model = gr.Dropdown(
+                                choices=model_choices,
+                                value=initial_model,
+                                label="Prediction model",
+                            )
+                            analytics_frame = gr.Slider(
+                                minimum=0,
+                                maximum=_max_delivery_frame(deliveries),
+                                value=initial_frame,
+                                step=1,
+                                label="Forecast origin frame",
+                            )
+                        analytics_button = gr.Button(
+                            "Reload trajectory analytics",
+                            variant="secondary",
+                        )
+                        analytics_status = gr.Markdown()
+                        with gr.Row():
+                            trajectory_plot = gr.Plot(label="Actual versus predicted trajectory")
+                            x_plot = gr.Plot(label="X coordinate")
+                        with gr.Row():
+                            y_plot = gr.Plot(label="Y coordinate")
+                            error_plot = gr.Plot(label="Prediction error by frame")
+                        attention_image = gr.Image(
+                            label="Attention heatmap",
                             type="pil",
-                            label="Spike detection",
                         )
-                with gr.Accordion(
-                    "Embedded audio fallback for private proxy sessions",
-                    open=False,
-                ):
-                    ultraedge_audio_fallback = gr.HTML(
-                        embedded_media_html(ultraedge_initial[0], "audio")
-                        if ultraedge_initial[0]
-                        else '<p class="media-note">Audio playback is unavailable.</p>'
-                    )
-                ultraedge_status = gr.Markdown(ultraedge_initial[4])
-                ultraedge_timing = gr.Markdown(ultraedge_initial[5])
-                ultraedge_results = gr.JSON(
-                    value=ultraedge_initial[3],
-                    label="Recorded edge analysis (source JSON)",
-                )
 
-                hotspot_initial = _hotspot_view(root, media_cache)
-                gr.Markdown("## Virtual Hot Spot — separate match demonstration")
-                gr.Markdown(
-                    "RGB-based simulation using manual region selection and Gaussian "
-                    "highlighting; not genuine thermal detection or confirmed contact."
-                )
-                with gr.Row():
-                    hotspot_original = gr.Image(
-                        value=hotspot_initial[0],
-                        type="pil",
-                        label="Original reference frame or combined-image fallback",
-                    )
-                    hotspot_highlighted = gr.Image(
-                        value=hotspot_initial[1],
-                        type="pil",
-                        label="RGB-highlighted simulation",
-                    )
-                hotspot_status = gr.Markdown(hotspot_initial[3])
-                hotspot_summary = gr.Markdown(hotspot_initial[4])
-                hotspot_results = gr.JSON(
-                    value=hotspot_initial[2],
-                    label="Recorded Hot Spot analysis (source JSON)",
-                )
+                        def update_frame_range(delivery_choice: str | None):
+                            delivery_id = _delivery_id_from_choice(delivery_choice)
+                            if delivery_id not in deliveries:
+                                return gr.update(minimum=0, maximum=1, value=0, step=1)
+                            maximum, preferred = _preferred_delivery_frame(
+                                deliveries[delivery_id]
+                            )
+                            return gr.update(
+                                minimum=0,
+                                maximum=max(maximum, 1),
+                                value=preferred,
+                                step=1,
+                            )
 
-                def refresh_drs_views():
-                    ultraedge = _ultraedge_view(root, media_cache)
-                    hotspot = _hotspot_view(root, media_cache)
-                    return (
-                        *ultraedge,
-                        (
-                            embedded_media_html(ultraedge[0], "audio")
-                            if ultraedge[0]
-                            else '<p class="media-note">Audio playback is unavailable.</p>'
-                        ),
-                        *hotspot,
-                    )
+                        def show_analytics(
+                            delivery_choice: str | None,
+                            frame_value: float,
+                            model_name: str | None,
+                        ):
+                            try:
+                                delivery_id = _delivery_id_from_choice(delivery_choice)
+                                if delivery_id not in deliveries:
+                                    raise FileNotFoundError("No processed delivery is selected.")
+                                if model_name not in models:
+                                    raise FileNotFoundError("No selected trained model is available.")
+                                selected = _selected_forecast(
+                                    root,
+                                    deliveries,
+                                    models,
+                                    delivery_id,
+                                    model_name,
+                                    frame_value,
+                                )
+                                width = selected["width"]
+                                height = selected["height"]
+                                origin = selected["origin"]
+                                selected_forecast = selected["forecast"]
+                                model = selected["model"]
+                                xy, x_chart, y_chart, error_chart = _plot_trajectory_analytics(
+                                    selected_forecast,
+                                    selected["bounce_point"],
+                                    selected["bounce_frame"],
+                                )
+                                attention_file = None
+                                attention_message = "Attention map unavailable for this model."
+                                if model_name in {"Attention-LSTM", "Transformer"}:
+                                    mask = np.asarray(selected_forecast["input_mask"], dtype=bool)
+                                    coordinates = np.asarray(
+                                        selected_forecast["input_coordinates"],
+                                        dtype=np.float32,
+                                    )
+                                    normalized = np.zeros_like(coordinates)
+                                    normalized[mask] = coordinates[mask] / np.asarray(
+                                        [width - 1, height - 1],
+                                        dtype=np.float32,
+                                    )
+                                    predict_normalized_batch(
+                                        model,
+                                        normalized[None, ...],
+                                        mask[None, ...],
+                                    )
+                                    weights = getattr(model, "attention_weights", None)
+                                    if weights is not None:
+                                        from src.prediction.evaluate import plot_attention_heatmap
 
-                ultraedge_refresh.click(
-                    refresh_drs_views,
-                    outputs=[
-                        ultraedge_audio,
-                        ultraedge_waveform,
-                        ultraedge_spikes,
-                        ultraedge_results,
-                        ultraedge_status,
-                        ultraedge_timing,
-                        ultraedge_audio_fallback,
-                        hotspot_original,
-                        hotspot_highlighted,
-                        hotspot_results,
-                        hotspot_status,
-                        hotspot_summary,
-                    ],
-                )
+                                        attention_path = (
+                                            root
+                                            / "outputs"
+                                            / "visualizations"
+                                            / "dashboard"
+                                            / f"delivery_{delivery_id:02d}_{_normalize_key(model_name)}_attention.png"
+                                        )
+                                        attention_file = plot_attention_heatmap(
+                                            weights,
+                                            attention_path,
+                                            sample_index=0,
+                                            layer=0,
+                                            head=0,
+                                        )
+                                        attention_message = "Attention heatmap generated from the selected input window."
+                                attention_image_value = (
+                                    media_cache.image(attention_file)
+                                    if attention_file is not None
+                                    else None
+                                )
+                                error = selected_forecast["prediction_error_px"]
+                                error_message = (
+                                    f"Using origin frame {origin}. Pixel-space ADE: "
+                                    f"{error:.2f} px."
+                                    if error is not None
+                                    else f"Using origin frame {origin}. No visible future targets for ADE."
+                                )
+                                return (
+                                    error_message + " " + attention_message,
+                                    xy,
+                                    x_chart,
+                                    y_chart,
+                                    error_chart,
+                                    attention_image_value,
+                                )
+                            except (
+                                FileNotFoundError,
+                                KeyError,
+                                OSError,
+                                TypeError,
+                                ValueError,
+                                RuntimeError,
+                            ) as error:
+                                blank = _empty_figure(str(error))
+                                return f"**Analytics unavailable:** {error}", blank, blank, blank, blank, None
 
+                        def load_selected_delivery_analytics(
+                            delivery_choice: str | None,
+                            model_name: str | None,
+                        ):
+                            slider_update = update_frame_range(delivery_choice)
+                            frame_value = slider_update.get("value", 0)
+                            outputs = show_analytics(
+                                delivery_choice,
+                                frame_value,
+                                model_name,
+                            )
+                            return slider_update, *outputs
+
+                        analytics_delivery.change(
+                            load_selected_delivery_analytics,
+                            inputs=[analytics_delivery, analytics_model],
+                            outputs=[
+                                analytics_frame,
+                                analytics_status,
+                                trajectory_plot,
+                                x_plot,
+                                y_plot,
+                                error_plot,
+                                attention_image,
+                            ],
+                        )
+                        app.load(
+                            load_selected_delivery_analytics,
+                            inputs=[analytics_delivery, analytics_model],
+                            outputs=[
+                                analytics_frame,
+                                analytics_status,
+                                trajectory_plot,
+                                x_plot,
+                                y_plot,
+                                error_plot,
+                                attention_image,
+                            ],
+                        )
+                        analytics_frame.change(
+                            show_analytics,
+                            inputs=[analytics_delivery, analytics_frame, analytics_model],
+                            outputs=[
+                                analytics_status,
+                                trajectory_plot,
+                                x_plot,
+                                y_plot,
+                                error_plot,
+                                attention_image,
+                            ],
+                        )
+                        analytics_model.change(
+                            show_analytics,
+                            inputs=[analytics_delivery, analytics_frame, analytics_model],
+                            outputs=[
+                                analytics_status,
+                                trajectory_plot,
+                                x_plot,
+                                y_plot,
+                                error_plot,
+                                attention_image,
+                            ],
+                        )
+                        analytics_button.click(
+                            show_analytics,
+                            inputs=[analytics_delivery, analytics_frame, analytics_model],
+                            outputs=[
+                                analytics_status,
+                                trajectory_plot,
+                                x_plot,
+                                y_plot,
+                                error_plot,
+                                attention_image,
+                            ],
+                        )
+
+            with gr.Tab("Hawk-Eye Simulation"):
                 gr.Markdown("## Interactive 3D trajectory and replay")
                 gr.Markdown(
                     "Depth is illustrative and not calibrated from camera geometry. "
@@ -2316,7 +3294,7 @@ def build_dashboard(
                 simulation_models = [*model_choices, "Baseline"]
                 with gr.Row():
                     simulation_delivery = gr.Dropdown(
-                        choices=delivery_choices,
+                        choices=reviewed_delivery_choices,
                         value=initial_delivery,
                         label="Simulation delivery",
                     )
@@ -2330,7 +3308,14 @@ def build_dashboard(
                     simulation_frame = gr.Slider(
                         minimum=0,
                         maximum=_max_delivery_frame(deliveries),
-                        value=0,
+                        value=(
+                            _preferred_delivery_frame(deliveries[
+                                _delivery_id_from_choice(initial_delivery)
+                            ])[1]
+                            if initial_delivery
+                            and _delivery_id_from_choice(initial_delivery) in deliveries
+                            else 0
+                        ),
                         step=1,
                         label="Forecast origin frame",
                     )
@@ -2359,16 +3344,11 @@ def build_dashboard(
                     delivery_id = _delivery_id_from_choice(delivery_choice)
                     if delivery_id not in deliveries:
                         return gr.update(minimum=0, maximum=1, value=0, step=1)
-                    try:
-                        maximum = int(
-                            pd.read_csv(deliveries[delivery_id]["trajectory"])["frame"].max()
-                        )
-                    except (OSError, ValueError, KeyError, pd.errors.ParserError):
-                        maximum = 0
+                    maximum, preferred = _preferred_delivery_frame(deliveries[delivery_id])
                     return gr.update(
                         minimum=0,
                         maximum=max(maximum, 1),
-                        value=0,
+                        value=preferred,
                         step=1,
                     )
 
@@ -2484,6 +3464,449 @@ def build_dashboard(
                     ],
                 )
 
+
+            with gr.Tab("UltraEdge"):
+                gr.Markdown(
+                    "These demonstrations are separate from validated model metrics. "
+                    "Saved UltraEdge and Virtual Hot Spot outputs are displayed as "
+                    "provided; neither confirms contact or a review outcome."
+                )
+                ultraedge_initial = _ultraedge_view(root, media_cache)
+                gr.Markdown("## UltraEdge — saved audio analysis")
+                ultraedge_refresh = gr.Button("Refresh DRS demonstration files")
+                with gr.Row():
+                    ultraedge_audio = gr.Audio(
+                        value=ultraedge_initial[0],
+                        type="filepath",
+                        label="Original audio",
+                        interactive=False,
+                        elem_id="saved-ultraedge-audio",
+                    )
+                    with gr.Column():
+                        ultraedge_waveform = gr.Image(
+                            value=ultraedge_initial[1],
+                            type="pil",
+                            label="Audio waveform",
+                        )
+                        ultraedge_spikes = gr.Image(
+                            value=ultraedge_initial[2],
+                            type="pil",
+                            label="Spike detection",
+                        )
+                with gr.Accordion(
+                    "Embedded audio fallback for private proxy sessions",
+                    open=False,
+                ):
+                    ultraedge_audio_fallback = gr.HTML(
+                        embedded_media_html(ultraedge_initial[0], "audio")
+                        if ultraedge_initial[0]
+                        else '<p class="media-note">Audio playback is unavailable.</p>'
+                    )
+                ultraedge_status = gr.Markdown(ultraedge_initial[4])
+                ultraedge_timing = gr.Markdown(ultraedge_initial[5])
+                ultraedge_results = gr.JSON(
+                    value=ultraedge_initial[3],
+                    label="Recorded edge analysis (source JSON)",
+                )
+                gr.Markdown("### Active video audio analysis")
+                gr.Markdown(
+                    "Runs signal-processing spike analysis on the video selected in "
+                    "Match Analysis. Results are saved under an isolated "
+                    "`outputs/active_video_demos/` folder and never overwrite the "
+                    "separate saved demonstration."
+                )
+                active_audio_button = gr.Button(
+                    "Analyze active video audio",
+                    variant="secondary",
+                )
+                with gr.Row():
+                    active_audio = gr.Audio(
+                        type="filepath",
+                        label="Active-video audio",
+                        interactive=False,
+                        elem_id="active-audio-sync",
+                    )
+                    active_waveform = gr.Image(
+                        type="pil",
+                        label="Active-video waveform",
+                    )
+                active_spike_plot = gr.Plot(
+                    label="Active-video spike events",
+                    value=_edge_event_figure(None),
+                    elem_id="active-audio-waveform",
+                )
+                active_audio_status = gr.Markdown()
+                active_audio_timing = gr.Markdown()
+                active_audio_results = gr.JSON(
+                    label="Active-video audio analysis (not contact confirmation)",
+                )
+
+                def analyze_active_audio(state: dict[str, Any]):
+                    try:
+                        audio, waveform, spikes, result, status, timing, updated_state = (
+                            _analyze_active_video_audio(root, state, media_cache)
+                        )
+                        return (
+                            audio,
+                            waveform,
+                            spikes,
+                            result,
+                            status,
+                            timing,
+                            updated_state,
+                            _active_context_text(updated_state),
+                            _audio_sync_offset_html(result),
+                        )
+                    except (
+                        FileNotFoundError,
+                        ImportError,
+                        OSError,
+                        RuntimeError,
+                        TypeError,
+                        ValueError,
+                    ) as error:
+                        return (
+                            None,
+                            None,
+                            _empty_figure(str(error)),
+                            None,
+                            f"**Active-video audio analysis unavailable:** {error}",
+                            "Audio-visual synchronization remains unverified.",
+                            state,
+                            _active_context_text(state),
+                            _audio_sync_offset_html(None),
+                        )
+
+                active_audio_button.click(
+                    analyze_active_audio,
+                    inputs=[active_video_state],
+                    outputs=[
+                        active_audio,
+                        active_waveform,
+                        active_spike_plot,
+                        active_audio_results,
+                        active_audio_status,
+                        active_audio_timing,
+                        active_video_state,
+                        active_context,
+                        active_sync_offset,
+                    ],
+                )
+
+
+            with gr.Tab("Virtual Hot Spot"):
+                hotspot_initial = _hotspot_view(root, media_cache)
+                hotspot_mode = gr.Radio(
+                    choices=[
+                        "Saved separate-match demonstration",
+                        "Manual RGB simulation on active video",
+                    ],
+                    value="Saved separate-match demonstration",
+                    label="Virtual Hot Spot mode",
+                )
+                with gr.Column() as saved_hotspot_panel:
+                    gr.Markdown("## Virtual Hot Spot — separate match demonstration")
+                    gr.Markdown(
+                        "RGB-based simulation using manual region selection and Gaussian "
+                        "highlighting; not genuine thermal detection or confirmed contact."
+                    )
+                    with gr.Row():
+                        hotspot_original = gr.Image(
+                            value=hotspot_initial[0],
+                            type="pil",
+                            label="Original reference frame or combined-image fallback",
+                        )
+                        hotspot_highlighted = gr.Image(
+                            value=hotspot_initial[1],
+                            type="pil",
+                            label="RGB-highlighted simulation",
+                        )
+                    hotspot_status = gr.Markdown(hotspot_initial[3])
+                    hotspot_summary = gr.Markdown(hotspot_initial[4])
+                    hotspot_results = gr.JSON(
+                        value=hotspot_initial[2],
+                        label="Recorded Hot Spot analysis (source JSON)",
+                    )
+                with gr.Column(visible=False) as active_hotspot_panel:
+                    gr.Markdown("## Manual RGB simulation — active video")
+                    gr.Markdown(
+                        "Select a frame, then click the region to illustrate. Optional "
+                        "optical flow follows the point where consistent. This is not "
+                        "thermal imaging, automated contact detection, or proof of impact."
+                    )
+                    active_hotspot_frame = gr.Slider(
+                        minimum=0,
+                        maximum=1,
+                        value=0,
+                        step=1,
+                        label="Active-video reference frame",
+                    )
+                    active_hotspot_preview = gr.Image(
+                        label="Click to choose an illustrative region",
+                        type="numpy",
+                        interactive=False,
+                        elem_id="manual-hotspot-frame",
+                    )
+                    hotspot_point_state = gr.State(None)
+                    hotspot_point_status = gr.Markdown(
+                        "Choose an active video in Match Analysis, then select a point."
+                    )
+                    with gr.Row():
+                        hotspot_radius = gr.Slider(
+                            minimum=4,
+                            maximum=60,
+                            value=18,
+                            step=1,
+                            label="Highlight radius (pixels)",
+                        )
+                        hotspot_intensity = gr.Slider(
+                            minimum=0.1,
+                            maximum=1.0,
+                            value=0.8,
+                            step=0.05,
+                            label="Illustrative highlight intensity",
+                        )
+                        hotspot_slow_motion = gr.Slider(
+                            minimum=1,
+                            maximum=8,
+                            value=5,
+                            step=0.5,
+                            label="Replay slow motion (×)",
+                        )
+                    hotspot_generate = gr.Button(
+                        "Generate manual replay",
+                        variant="primary",
+                    )
+                    active_hotspot_video = gr.Video(
+                        label="Manual RGB simulation replay",
+                    )
+                    active_hotspot_status = gr.Markdown()
+                    active_hotspot_results = gr.JSON(
+                        label="Simulation metadata and limitations",
+                    )
+
+                def set_hotspot_mode(mode: str):
+                    active = mode == "Manual RGB simulation on active video"
+                    return gr.update(visible=not active), gr.update(visible=active)
+
+                hotspot_mode.change(
+                    set_hotspot_mode,
+                    inputs=[hotspot_mode],
+                    outputs=[saved_hotspot_panel, active_hotspot_panel],
+                )
+
+                def update_hotspot_preview(state: dict[str, Any]):
+                    maximum, preferred = _active_frame_range(state)
+                    frame_index = int(state.get("selected_frame", preferred))
+                    frame_index = min(max(frame_index, 0), maximum)
+                    return (
+                        gr.update(
+                            minimum=0,
+                            maximum=max(maximum, 1),
+                            value=frame_index,
+                            step=1,
+                        ),
+                        _frame_preview(state.get("video_path"), frame_index),
+                        None,
+                        "Select an active video frame and click the illustrative region.",
+                    )
+
+                active_video_state.change(
+                    update_hotspot_preview,
+                    inputs=[active_video_state],
+                    outputs=[
+                        active_hotspot_frame,
+                        active_hotspot_preview,
+                        hotspot_point_state,
+                        hotspot_point_status,
+                    ],
+                )
+
+                def update_hotspot_frame(frame_index: float, state: dict[str, Any]):
+                    updated_state = dict(state)
+                    updated_state["selected_frame"] = int(frame_index)
+                    return (
+                        _frame_preview(state.get("video_path"), frame_index),
+                        None,
+                        "Frame updated. Click the region to illustrate.",
+                        updated_state,
+                        _active_context_text(updated_state),
+                    )
+
+                active_hotspot_frame.change(
+                    update_hotspot_frame,
+                    inputs=[active_hotspot_frame, active_video_state],
+                    outputs=[
+                        active_hotspot_preview,
+                        hotspot_point_state,
+                        hotspot_point_status,
+                        active_video_state,
+                        active_context,
+                    ],
+                )
+
+                def choose_hotspot_point(
+                    state: dict[str, Any],
+                    frame_index: float,
+                    event: gr.SelectData,
+                ):
+                    video_path = state.get("video_path")
+                    if not video_path or not Path(video_path).is_file():
+                        return None, "Select an active video in Match Analysis first."
+                    try:
+                        point = _selection_point(event)
+                        properties = _video_properties(video_path)
+                        x, y = int(round(point[0])), int(round(point[1]))
+                        if not 0 <= x < properties["width"] or not 0 <= y < properties["height"]:
+                            raise ValueError("Selected point falls outside the video frame.")
+                    except (OSError, TypeError, ValueError) as error:
+                        return None, f"Could not select the region: {error}"
+                    selection = {"frame": int(frame_index), "x": x, "y": y}
+                    return (
+                        selection,
+                        f"Manual region selected at frame {int(frame_index)}, "
+                        f"({x}, {y}) original pixels.",
+                    )
+
+                active_hotspot_preview.select(
+                    choose_hotspot_point,
+                    inputs=[active_video_state, active_hotspot_frame],
+                    outputs=[hotspot_point_state, hotspot_point_status],
+                )
+
+                def generate_hotspot_replay(
+                    state: dict[str, Any],
+                    selection: dict[str, int] | None,
+                    radius: float,
+                    intensity: float,
+                    slow_factor: float,
+                ):
+                    try:
+                        video_path = state.get("video_path")
+                        if not video_path or not Path(video_path).is_file():
+                            raise FileNotFoundError(
+                                "Select an active video in Match Analysis first."
+                            )
+                        if selection is None:
+                            raise ValueError("Click an illustrative point in the frame first.")
+                        from src.computer_vision.virtual_hotspot import export_manual_replay
+
+                        output_dir = _active_video_output_dir(root, video_path) / "virtual_hotspot"
+                        result = export_manual_replay(
+                            video_path,
+                            output_dir,
+                            selection,
+                            radius=int(radius),
+                            intensity=float(intensity),
+                            slow_motion_factor=float(slow_factor),
+                        )
+                        result_file = Path(str(result["results"]))
+                        details, _ = _read_result_json(result_file)
+                        staged_video = media_cache.video(result["video"])
+                        return (
+                            str(staged_video) if staged_video else None,
+                            "Manual RGB Gaussian illustration exported. "
+                            "Optical-flow tracking is approximate; contact is not confirmed.",
+                            details,
+                        )
+                    except (
+                        FileNotFoundError,
+                        ImportError,
+                        OSError,
+                        RuntimeError,
+                        TypeError,
+                        ValueError,
+                    ) as error:
+                        return None, f"**Simulation unavailable:** {error}", None
+
+                hotspot_generate.click(
+                    generate_hotspot_replay,
+                    inputs=[
+                        active_video_state,
+                        hotspot_point_state,
+                        hotspot_radius,
+                        hotspot_intensity,
+                        hotspot_slow_motion,
+                    ],
+                    outputs=[
+                        active_hotspot_video,
+                        active_hotspot_status,
+                        active_hotspot_results,
+                    ],
+                )
+
+                def refresh_drs_views():
+                    ultraedge = _ultraedge_view(root, media_cache)
+                    hotspot = _hotspot_view(root, media_cache)
+                    return (
+                        *ultraedge,
+                        (
+                            embedded_media_html(ultraedge[0], "audio")
+                            if ultraedge[0]
+                            else '<p class="media-note">Audio playback is unavailable.</p>'
+                        ),
+                        *hotspot,
+                    )
+
+                ultraedge_refresh.click(
+                    refresh_drs_views,
+                    outputs=[
+                        ultraedge_audio,
+                        ultraedge_waveform,
+                        ultraedge_spikes,
+                        ultraedge_results,
+                        ultraedge_status,
+                        ultraedge_timing,
+                        ultraedge_audio_fallback,
+                        hotspot_original,
+                        hotspot_highlighted,
+                        hotspot_results,
+                        hotspot_status,
+                        hotspot_summary,
+                    ],
+                )
+
+        def sync_active_delivery(state: dict[str, Any]):
+            context = _active_context_text(state)
+            delivery_id = state.get("delivery_id")
+            if (
+                state.get("mode") == REVIEWED_MODE
+                and delivery_id in deliveries
+            ):
+                choice = f"delivery_{int(delivery_id):02d}"
+                return (
+                    context,
+                    gr.update(value=choice),
+                    gr.update(value=choice),
+                    gr.update(value=choice),
+                )
+            return context, gr.update(), gr.update(), gr.update()
+
+        def state_from_delivery_choice(delivery_choice: str | None):
+            delivery_id = _delivery_id_from_choice(delivery_choice)
+            return _reviewed_active_state(root, delivery_id, reviewed_deliveries)
+
+        active_video_state.change(
+            sync_active_delivery,
+            inputs=[active_video_state],
+            outputs=[
+                active_context,
+                reviewed_delivery,
+                analytics_delivery,
+                simulation_delivery,
+            ],
+        )
+        analytics_delivery.input(
+            state_from_delivery_choice,
+            inputs=[analytics_delivery],
+            outputs=[active_video_state],
+        )
+        simulation_delivery.input(
+            state_from_delivery_choice,
+            inputs=[simulation_delivery],
+            outputs=[active_video_state],
+        )
+
     return app
 
 
@@ -2512,6 +3935,7 @@ def launch_dashboard(
             secondary_hue="cyan",
             neutral_hue="slate",
         ),
+        head=MEDIA_SYNC_HEAD,
         css=NORMALIZE_CSS,
     )
 

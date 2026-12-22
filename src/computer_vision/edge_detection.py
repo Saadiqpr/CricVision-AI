@@ -1,6 +1,7 @@
 """Experimental audio spikes. No edge or impact classification."""
 
 import json
+import shutil
 import subprocess
 import numpy as np
 from scipy.signal import butter, sosfiltfilt, find_peaks
@@ -26,7 +27,35 @@ def analyze(path, out, times, start):
         )
     )
     if not streams.get("streams"):
+        (out / "original_audio.wav").unlink(missing_ok=True)
         return None, None
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise FileNotFoundError("FFmpeg is required to extract audio playback.")
+    audio_path = out / "original_audio.wav"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "44100",
+            "-c:a",
+            "pcm_s16le",
+            str(audio_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     rate = 44100
     raw = run(
         "ffmpeg",
@@ -104,6 +133,7 @@ def analyze(path, out, times, start):
     fig.savefig(png, dpi=140)
     data = dict(
         audio_available=True,
+        audio_file=audio_path.name,
         sample_rate=rate,
         audio_start_relative_to_video_sec=offset,
         audio_spike_detected=bool(events),

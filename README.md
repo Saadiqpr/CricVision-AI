@@ -159,10 +159,19 @@ onward, using the frame in `bounce_results.json` or the trajectory CSV.
 
 ### Gradio dashboard
 
-The five dashboard tabs show project status, video analysis, saved model
-comparisons, trajectory analytics, and separate DRS demonstrations. Video
-Analysis opens in **Reviewed Delivery Mode (Default)** and uses only available
-reviewed deliveries 01–05. **Experimental Video Upload** calls Bilal's
+The six-section dashboard provides **Dashboard**, **Match Analysis**,
+**AI Laboratory**, **Hawk-Eye Simulation**, **UltraEdge**, and
+**Virtual Hot Spot** views. Dashboard cards report delivery/frame/model counts,
+mean ADE, visibility, runtime readiness, model ranking, and recent analysis
+history. Match Analysis is the source of a shared active-video selection;
+frame previews and image clicks support original-pixel, semi-automatic ball
+anchors. AI Laboratory combines model comparisons with trajectory, X/Y,
+per-frame pixel-error, and attention visualizations. The Hawk-Eye view includes
+the interactive approximate 3D trajectory and clearly experimental LBW
+illustration.
+
+Match Analysis opens in **Reviewed Delivery Mode (Default)** and uses only
+available reviewed deliveries 01–05. **Experimental Video Upload** calls Bilal's
 `process_video(video_path, output_dir, delivery_id=1)` and stores results in a
 unique upload folder; it never writes into the reviewed delivery folders.
 Tracking coverage and detected/missing frame IDs are calculated from the
@@ -173,6 +182,13 @@ quality gate, not a validated accuracy threshold. Automatic tracking achieved
 21.51% coverage on Bilal's reference clip and should not be treated as reliable.
 Semi-automatic initialization accepts two consecutive original-pixel anchors,
 and still applies the same coverage/window checks.
+
+The saved UltraEdge and separate-match Virtual Hot Spot demonstrations remain
+available independently. Both sections also offer active-video workflows:
+audio-spike analysis is isolated under `outputs/active_video_demos/` and is
+explicitly not contact confirmation; manual RGB Hot Spot replay uses a clicked
+region with approximate optical-flow tracking and Gaussian highlighting. It is
+not thermal imaging, automated contact detection, or proof of impact.
 
 Real evaluation metrics and synthetic test metrics remain separate. The dashboard reads
 `outputs/delivery_*/trajectory.csv`, metadata and bounce files,

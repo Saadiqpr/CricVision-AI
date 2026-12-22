@@ -1,6 +1,6 @@
 """Run from the project root with python -m unittest discover -s tests -p test_cv.py"""
 
-import csv, json, subprocess, tempfile, unittest
+import csv, json, subprocess, tempfile, unittest, wave
 from pathlib import Path
 from unittest.mock import patch
 import cv2
@@ -8,7 +8,10 @@ import numpy as np
 from src.computer_vision import process_video
 from src.computer_vision.pipeline import HEADER
 from src.computer_vision.review import use_reviewed_csv
-from src.computer_vision.virtual_hotspot import generate_virtual_hotspot
+from src.computer_vision.virtual_hotspot import (
+    export_manual_replay,
+    generate_virtual_hotspot,
+)
 
 
 class PipelineTest(unittest.TestCase):
@@ -40,6 +43,7 @@ class PipelineTest(unittest.TestCase):
         self.assertIsNone(out["audio_waveform"])
         self.assertIsNone(out["virtual_hotspot"])
         self.assertIsNone(out["edge_results"])
+        self.assertFalse((self.root / "s" / "original_audio.wav").exists())
         self.assertTrue(Path(out["annotated_video"]).stat().st_size)
         with open(out["trajectory_csv"]) as f:
             r = csv.DictReader(f)
@@ -87,6 +91,43 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(js["contact_status"], "Inconclusive")
         self.assertTrue(any(abs(p["time_sec"] - 0.22) < 0.05 for p in js["spikes"]))
         self.assertTrue(Path(out["audio_waveform"]).stat().st_size)
+        with wave.open(str(self.root / "a" / "original_audio.wav"), "rb") as audio_file:
+            self.assertEqual(audio_file.getframerate(), 44100)
+            self.assertGreater(audio_file.getnframes(), 0)
+
+    def test_manual_virtual_hotspot_replay_is_h264_and_not_contact_detection(self):
+        result = export_manual_replay(
+            self.clip,
+            self.root / "hotspot_replay",
+            {"frame": 7, "x": 171, "y": 146},
+            radius=12,
+            intensity=0.8,
+            fade_frames=2,
+        )
+
+        video = Path(result["video"])
+        self.assertTrue(video.is_file())
+        probe = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,pix_fmt",
+                "-of",
+                "json",
+                str(video),
+            ],
+            text=True,
+        )
+        stream = json.loads(probe)["streams"][0]
+        self.assertEqual(stream["codec_name"], "h264")
+        self.assertEqual(stream["pix_fmt"], "yuv420p")
+        manifest = json.loads(Path(result["results"]).read_text())
+        self.assertFalse(manifest["contact_confirmed"])
+        self.assertGreaterEqual(result["tracked_frames"], 1)
 
     def test_manual(self):
         (self.root / "tracking.json").write_text(
