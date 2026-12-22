@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +25,10 @@ from src.prediction.predict import predict_normalized_batch
 INPUT_LENGTH = 10
 PREDICTION_LENGTH = 5
 
-OBSERVED_COLOR = (0, 210, 0)
-PREDICTED_COLOR = (30, 30, 240)
-ACTUAL_COLOR = (240, 100, 20)
-BOUNCE_COLOR = (0, 230, 255)
+OBSERVED_COLOR = (0, 255, 0)
+PREDICTED_COLOR = (0, 0, 255)
+ACTUAL_COLOR = (255, 0, 0)
+BOUNCE_COLOR = (0, 255, 255)
 
 TrajectorySource = pd.DataFrame | str | Path
 Predictor = Any
@@ -230,10 +233,12 @@ def prepare_delivery_predictions(
             dtype=np.float32,
         )
         actual_mask = np.zeros(PREDICTION_LENGTH, dtype=bool)
+        actual_frame_mask = np.zeros(PREDICTION_LENGTH, dtype=bool)
         for index, frame in enumerate(actual_frames):
             row = frame_rows.get(int(frame))
             if row is None:
                 continue
+            actual_frame_mask[index] = True
             coordinate = _visible_coordinate(row, width, height)
             if coordinate is not None:
                 actual_coordinates[index] = coordinate
@@ -270,6 +275,7 @@ def prepare_delivery_predictions(
                 "actual_frames": actual_frames.copy(),
                 "actual_coordinates": actual_coordinates.copy(),
                 "actual_mask": actual_mask.copy(),
+                "actual_frame_mask": actual_frame_mask.copy(),
                 "prediction_error_px": prediction_error,
                 "video_width": width,
                 "video_height": height,
@@ -299,6 +305,8 @@ def _parse_point(value: Any) -> tuple[float, float] | None:
             "estimated_coordinates",
             "coordinates",
             "bounce",
+            "bounce_event",
+            "bounce_events",
             "bounce_results",
             "results",
         ):
@@ -322,12 +330,51 @@ def _parse_point(value: Any) -> tuple[float, float] | None:
     return None
 
 
-def _load_bounce_point(
+def _event_frame(value: Mapping[str, Any]) -> int | None:
+    for key in ("frame", "bounce_frame", "frame_number"):
+        if key in value and value[key] is not None:
+            frame = float(value[key])
+            if not math.isfinite(frame) or frame < 0 or not frame.is_integer():
+                raise ValueError("bounce frame must be a non-negative integer")
+            return int(frame)
+    return None
+
+
+def _parse_bounce_event(
+    value: Any,
+) -> tuple[tuple[float, float] | None, int | None]:
+    if isinstance(value, Mapping):
+        frame = _event_frame(value)
+        point = _parse_point(value)
+        if point is not None:
+            return point, frame
+        for key in (
+            "bounce_event",
+            "bounce_events",
+            "bounce_results",
+            "results",
+        ):
+            if key in value:
+                point, nested_frame = _parse_bounce_event(value[key])
+                if point is not None:
+                    return point, frame if frame is not None else nested_frame
+        return None, frame
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for item in value:
+            point, frame = _parse_bounce_event(item)
+            if point is not None:
+                return point, frame
+    return None, None
+
+
+def _load_bounce_event(
     bounce_results: Mapping[str, Any] | Sequence[Any] | str | Path | None,
     delivery_id: int,
-) -> tuple[float, float] | None:
+    *,
+    require_point: bool = True,
+) -> tuple[tuple[float, float] | None, int | None]:
     if bounce_results is None:
-        return None
+        return None, None
     if isinstance(bounce_results, (str, Path)):
         bounce_path = Path(bounce_results)
         if not bounce_path.is_file():
@@ -357,13 +404,58 @@ def _load_bounce_point(
             or int(item["delivery_id"]) == delivery_id
         ]
         payload = matching
-    point = _parse_point(payload)
-    if point is None:
+    point, frame = _parse_bounce_event(payload)
+    if point is None and require_point:
         raise ValueError(
             "bounce results must contain x/y, estimated_x/estimated_y, or "
             "bounce_point coordinates"
         )
+    return point, frame
+
+
+def _load_bounce_point(
+    bounce_results: Mapping[str, Any] | Sequence[Any] | str | Path | None,
+    delivery_id: int,
+) -> tuple[float, float] | None:
+    point, _ = _load_bounce_event(bounce_results, delivery_id)
     return point
+
+
+def _trajectory_bounce_frame(data: pd.DataFrame) -> int | None:
+    if "bounce" not in data:
+        return None
+    bounce = pd.to_numeric(data["bounce"], errors="coerce")
+    events = data.loc[bounce == 1, "frame"]
+    return None if events.empty else int(events.min())
+
+
+def _resolve_bounce_event(
+    data: pd.DataFrame,
+    *,
+    delivery_id: int,
+    width: int,
+    height: int,
+    bounce_point: Sequence[float] | None,
+    bounce_frame: int | None,
+    bounce_results: Mapping[str, Any] | Sequence[Any] | str | Path | None,
+) -> tuple[tuple[float, float] | None, int | None]:
+    result_point, result_frame = _load_bounce_event(
+        bounce_results,
+        delivery_id,
+        require_point=bounce_point is None,
+    )
+    if bounce_point is None:
+        bounce_point = result_point
+    if bounce_frame is None:
+        bounce_frame = result_frame
+    if bounce_frame is None:
+        bounce_frame = _trajectory_bounce_frame(data)
+    if bounce_frame is not None:
+        frame = float(bounce_frame)
+        if not math.isfinite(frame) or frame < 0 or not frame.is_integer():
+            raise ValueError("bounce_frame must be a non-negative integer")
+        bounce_frame = int(frame)
+    return _validate_bounce_point(bounce_point, width, height), bounce_frame
 
 
 def _validate_bounce_point(
@@ -390,6 +482,74 @@ def _coordinates_with_gaps(
     return result
 
 
+def _has_complete_horizon(
+    forecast: ForecastRecord,
+    origin_frame: int,
+    frame_count: int,
+) -> bool:
+    actual_frames = np.asarray(forecast["actual_frames"], dtype=np.int64)
+    if actual_frames.shape != (PREDICTION_LENGTH,):
+        return False
+    expected_frames = np.arange(
+        origin_frame + 1,
+        origin_frame + PREDICTION_LENGTH + 1,
+        dtype=np.int64,
+    )
+    if not np.array_equal(actual_frames, expected_frames):
+        return False
+    frame_mask = np.asarray(
+        forecast.get("actual_frame_mask", np.ones(PREDICTION_LENGTH)),
+        dtype=bool,
+    )
+    return bool(
+        frame_mask.shape == (PREDICTION_LENGTH,)
+        and frame_mask.all()
+        and (frame_count <= 0 or actual_frames[-1] < frame_count)
+    )
+
+
+def _select_comparison_origin(
+    predictions: Forecasts,
+    *,
+    frame_count: int,
+    origin_frame: int | None = None,
+) -> int:
+    if origin_frame is not None:
+        if isinstance(origin_frame, bool) or not isinstance(origin_frame, (int, np.integer)):
+            raise ValueError("origin_frame must be an integer")
+        forecasts = predictions.get(int(origin_frame))
+        if not forecasts or not any(
+            _has_complete_horizon(forecast, int(origin_frame), frame_count)
+            and np.asarray(forecast["actual_mask"], dtype=bool).any()
+            for forecast in forecasts.values()
+        ):
+            raise ValueError(
+                f"origin frame {origin_frame} must have a complete five-frame "
+                "horizon and at least one visible future target"
+            )
+        return int(origin_frame)
+
+    candidates: list[tuple[int, int]] = []
+    for frame, forecasts in predictions.items():
+        complete = [
+            forecast
+            for forecast in forecasts.values()
+            if _has_complete_horizon(forecast, frame, frame_count)
+        ]
+        if complete:
+            visible_targets = max(
+                int(np.asarray(forecast["actual_mask"], dtype=bool).sum())
+                for forecast in complete
+            )
+            if visible_targets:
+                candidates.append((visible_targets, frame))
+    if not candidates:
+        raise ValueError(
+            "no complete five-frame prediction horizon has visible future targets"
+        )
+    return max(candidates, key=lambda item: (item[0], -item[1]))[1]
+
+
 def plot_model_comparison(
     predictions: Forecasts,
     output_path: str | Path,
@@ -414,18 +574,19 @@ def plot_model_comparison(
     model_forecasts = predictions[frame_number]
     if not model_forecasts:
         raise ValueError(f"no model forecasts are available for frame {frame_number}")
+    if len(model_forecasts) > 6:
+        raise ValueError("the comparison plot supports at most six models")
     if video_frame is not None and video_frame.shape[:2] != (height, width):
         raise ValueError("video_frame dimensions do not match width and height")
     bounce_point = _validate_bounce_point(bounce_point, width, height)
 
     figure, axes = plt.subplots(
-        1,
-        len(model_forecasts),
-        figsize=(6 * len(model_forecasts), 5),
+        2,
+        3,
+        figsize=(24, 16),
         squeeze=False,
     )
-    pixel_scale = np.asarray([width - 1, height - 1], dtype=np.float64)
-    for axis, (name, forecast) in zip(axes[0], model_forecasts.items()):
+    for axis, (name, forecast) in zip(axes.flat, model_forecasts.items()):
         if video_frame is not None:
             axis.imshow(cv2.cvtColor(video_frame, cv2.COLOR_BGR2RGB))
 
@@ -436,8 +597,8 @@ def plot_model_comparison(
         axis.plot(
             observed[:, 0],
             observed[:, 1],
-            color="#00c853",
-            linewidth=2,
+            color="#008000",
+            linewidth=2.5,
             marker="o",
             label="Observed",
         )
@@ -456,9 +617,9 @@ def plot_model_comparison(
         axis.plot(
             prediction_path[:, 0],
             prediction_path[:, 1],
-            color="#ff1744",
+            color="#ff0000",
             linestyle="--",
-            linewidth=2,
+            linewidth=2.5,
             marker="x",
             label="Predicted future",
         )
@@ -476,8 +637,8 @@ def plot_model_comparison(
         axis.plot(
             actual[:, 0],
             actual[:, 1],
-            color="#2979ff",
-            linewidth=2,
+            color="#0000ff",
+            linewidth=2.5,
             marker="o",
             label="Actual future",
         )
@@ -485,31 +646,38 @@ def plot_model_comparison(
             axis.scatter(
                 [bounce_point[0]],
                 [bounce_point[1]],
-                color="#ffeb3b",
+                color="#ffff00",
                 edgecolors="black",
                 marker="o",
-                s=100,
+                s=140,
                 label="Estimated bounce",
                 zorder=5,
             )
 
         error = forecast["prediction_error_px"]
         error_label = "N/A" if error is None else f"{error:.2f} px"
-        axis.set_title(f"{name}\nFrame {frame_number} | Error {error_label}")
+        axis.set_title(
+            f"{name}\nOrigin {frame_number} | ADE {error_label}",
+            fontsize=17,
+            fontweight="bold",
+        )
         axis.set_xlim(0, width - 1)
         axis.set_ylim(height - 1, 0)
-        axis.set_xlabel("X (pixels)")
-        axis.set_ylabel("Y (pixels)")
+        axis.set_xlabel("X (pixels)", fontsize=14)
+        axis.set_ylabel("Y (pixels)", fontsize=14)
+        axis.tick_params(axis="both", labelsize=12)
         axis.grid(alpha=0.2)
         if video_frame is None:
             axis.set_aspect("equal", adjustable="box")
-        axis.legend(fontsize="small", loc="best")
+        axis.legend(fontsize=11, loc="best")
 
-    figure.suptitle("Trajectory Model Comparison")
-    figure.tight_layout()
+    for axis in list(axes.flat)[len(model_forecasts) :]:
+        axis.set_visible(False)
+    figure.suptitle("Trajectory Model Comparison", fontsize=24, fontweight="bold")
+    figure.tight_layout(rect=(0, 0, 1, 0.96))
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output_path, dpi=160)
+    figure.savefig(output_path, dpi=220)
     plt.close(figure)
     return output_path
 
@@ -688,9 +856,9 @@ def _draw_label(
             text,
             origin,
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
+            0.68,
             (255, 255, 255),
-            1,
+            2,
             cv2.LINE_AA,
         )
 
@@ -730,6 +898,109 @@ def _read_video_frame(video_path: str | Path, frame_number: int) -> np.ndarray:
         capture.release()
 
 
+def _validate_slow_motion_factor(slow_motion_factor: float) -> None:
+    if not math.isfinite(slow_motion_factor) or not 1 <= slow_motion_factor <= 8:
+        raise ValueError("slow_motion_factor must be finite and between 1 and 8")
+
+
+def _encode_h264_mp4(
+    output_path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    frames: Iterable[np.ndarray],
+) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise FileNotFoundError(
+            "FFmpeg is required for H.264 MP4 export; install FFmpeg and add it to PATH"
+        )
+    if width % 2 or height % 2:
+        raise ValueError("H.264 yuv420p export requires even video dimensions")
+
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "bgr24",
+        "-video_size",
+        f"{width}x{height}",
+        "-framerate",
+        f"{fps:.8f}",
+        "-i",
+        "pipe:0",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile() as error_log:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=error_log,
+        )
+        frame_count = 0
+        try:
+            if process.stdin is None:
+                raise RuntimeError("could not open FFmpeg input stream")
+            try:
+                for frame in frames:
+                    if frame.shape != (height, width, 3):
+                        raise ValueError(
+                            "encoded frames must match source video dimensions"
+                        )
+                    process.stdin.write(np.ascontiguousarray(frame).tobytes())
+                    frame_count += 1
+                process.stdin.close()
+            except (BrokenPipeError, OSError) as error:
+                process.wait()
+                error_log.seek(0)
+                details = error_log.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"FFmpeg stopped accepting frames: {details or error}"
+                ) from error
+            return_code = process.wait()
+            if return_code != 0:
+                error_log.seek(0)
+                details = error_log.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"FFmpeg H.264 encoding failed with exit code {return_code}: "
+                    f"{details}"
+                )
+            if frame_count == 0:
+                raise ValueError("video contains no decodable frames")
+            if not output_path.is_file() or output_path.stat().st_size == 0:
+                raise RuntimeError(f"FFmpeg did not create an MP4 file: {output_path}")
+        except Exception:
+            if process.stdin is not None and not process.stdin.closed:
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+            if process.poll() is None:
+                process.terminate()
+            process.wait()
+            output_path.unlink(missing_ok=True)
+            raise
+
+
 def annotate_trajectory_video(
     video_path: str | Path,
     trajectory: TrajectorySource,
@@ -739,6 +1010,7 @@ def annotate_trajectory_video(
     model_name: str,
     delivery_id: int | None = None,
     bounce_point: tuple[float, float] | None = None,
+    bounce_frame: int | None = None,
     bounce_results: Mapping[str, Any] | Sequence[Any] | str | Path | None = None,
     slow_motion_factor: float = 1.0,
 ) -> Path:
@@ -748,8 +1020,7 @@ def annotate_trajectory_video(
     after that horizon has played. The actual future is visualization-only and
     is never supplied to prediction.
     """
-    if not math.isfinite(slow_motion_factor) or slow_motion_factor < 1:
-        raise ValueError("slow_motion_factor must be finite and at least 1")
+    _validate_slow_motion_factor(slow_motion_factor)
     output_path = Path(output_path)
     if output_path.suffix.lower() != ".mp4":
         raise ValueError("annotated video output path must use the .mp4 extension")
@@ -758,9 +1029,15 @@ def annotate_trajectory_video(
 
     width, height, source_fps, _ = _video_metadata(video_path)
     data, selected_delivery_id = _select_delivery(trajectory, delivery_id)
-    if bounce_point is None:
-        bounce_point = _load_bounce_point(bounce_results, selected_delivery_id)
-    bounce_point = _validate_bounce_point(bounce_point, width, height)
+    bounce_point, bounce_frame = _resolve_bounce_event(
+        data,
+        delivery_id=selected_delivery_id,
+        width=width,
+        height=height,
+        bounce_point=bounce_point,
+        bounce_frame=bounce_frame,
+        bounce_results=bounce_results,
+    )
     forecast_delivery_ids = {
         forecast["delivery_id"]
         for frame_models in predictions.values()
@@ -780,18 +1057,8 @@ def annotate_trajectory_video(
     if not capture.isOpened():
         capture.release()
         raise ValueError(f"could not open video: {video_path}")
-    writer = None
-    written_frames = 0
-    try:
-        writer = cv2.VideoWriter(
-            str(output_path),
-            cv2.VideoWriter_fourcc(*"mp4v"),
-            source_fps / slow_motion_factor,
-            (width, height),
-        )
-        if not writer.isOpened():
-            raise RuntimeError(f"could not create MP4 video: {output_path}")
 
+    def annotated_frames():
         frame_number = 0
         while True:
             success, frame = capture.read()
@@ -842,17 +1109,26 @@ def annotate_trajectory_video(
                     radius=4,
                 )
 
-            _draw_bounce_marker(frame, bounce_point)
+            available_bounce = (
+                bounce_point
+                if bounce_frame is not None and frame_number >= bounce_frame
+                else None
+            )
+            _draw_bounce_marker(frame, available_bounce)
             _draw_label(frame, model_name, frame_number, forecast)
-            writer.write(frame)
-            written_frames += 1
+            yield frame
             frame_number += 1
-        if written_frames == 0:
-            raise ValueError(f"video contains no decodable frames: {video_path}")
+
+    try:
+        _encode_h264_mp4(
+            output_path,
+            width=width,
+            height=height,
+            fps=source_fps / slow_motion_factor,
+            frames=annotated_frames(),
+        )
     finally:
         capture.release()
-        if writer is not None:
-            writer.release()
 
     return output_path
 
@@ -866,14 +1142,15 @@ def visualize_delivery(
     delivery_id: int | None = None,
     model_name: str | None = None,
     comparison_frame: int | None = None,
+    origin_frame: int | None = None,
     bounce_point: tuple[float, float] | None = None,
+    bounce_frame: int | None = None,
     bounce_results: Mapping[str, Any] | Sequence[Any] | str | Path | None = None,
     slow_motion_factor: float = 1.0,
 ) -> dict[str, Any]:
     """Create an annotated MP4 and a side-by-side plot for one delivery."""
-    if not math.isfinite(slow_motion_factor) or slow_motion_factor < 1:
-        raise ValueError("slow_motion_factor must be finite and at least 1")
-    width, height, _, _ = _video_metadata(video_path)
+    _validate_slow_motion_factor(slow_motion_factor)
+    width, height, _, video_frame_count = _video_metadata(video_path)
     data, selected_delivery_id = _select_delivery(trajectory, delivery_id)
     forecasts = prepare_delivery_predictions(
         data,
@@ -889,15 +1166,35 @@ def visualize_delivery(
     model_name = model_name or next(iter(predictors))
     if not any(model_name in row for row in forecasts.values()):
         raise ValueError(f"model {model_name!r} has no forecasts for this delivery")
-    if bounce_point is None:
-        bounce_point = _load_bounce_point(bounce_results, selected_delivery_id)
-    bounce_point = _validate_bounce_point(bounce_point, width, height)
-
-    if comparison_frame is None:
-        comparison_frame = max(forecasts)
-    if comparison_frame not in forecasts:
-        raise ValueError(f"no forecasts are available for frame {comparison_frame}")
-    comparison_image = _read_video_frame(video_path, comparison_frame)
+    bounce_point, bounce_frame = _resolve_bounce_event(
+        data,
+        delivery_id=selected_delivery_id,
+        width=width,
+        height=height,
+        bounce_point=bounce_point,
+        bounce_frame=bounce_frame,
+        bounce_results=bounce_results,
+    )
+    if (
+        comparison_frame is not None
+        and origin_frame is not None
+        and comparison_frame != origin_frame
+    ):
+        raise ValueError("comparison_frame and origin_frame must match when both are set")
+    requested_origin = origin_frame if origin_frame is not None else comparison_frame
+    selected_origin = _select_comparison_origin(
+        forecasts,
+        frame_count=video_frame_count,
+        origin_frame=requested_origin,
+    )
+    comparison_image = _read_video_frame(video_path, selected_origin)
+    comparison_bounce = (
+        bounce_point
+        if bounce_point is not None
+        and bounce_frame is not None
+        and selected_origin >= bounce_frame
+        else None
+    )
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -909,11 +1206,11 @@ def visualize_delivery(
     plot_model_comparison(
         forecasts,
         comparison_path,
-        frame_number=comparison_frame,
+        frame_number=selected_origin,
         video_frame=comparison_image,
         width=width,
         height=height,
-        bounce_point=bounce_point,
+        bounce_point=comparison_bounce,
     )
     annotate_trajectory_video(
         video_path,
@@ -923,11 +1220,14 @@ def visualize_delivery(
         model_name=model_name,
         delivery_id=selected_delivery_id,
         bounce_point=bounce_point,
+        bounce_frame=bounce_frame,
         slow_motion_factor=slow_motion_factor,
     )
     return {
         "delivery_id": selected_delivery_id,
         "model_name": model_name,
+        "origin_frame": selected_origin,
+        "comparison_frame": selected_origin,
         "annotated_video": video_output_path,
         "comparison_plot": comparison_path,
         "prediction_records": forecasts,

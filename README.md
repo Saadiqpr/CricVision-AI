@@ -124,9 +124,13 @@ Transformer layer/head for visualization.
 `plot_model_comparison`, `annotate_trajectory_video`, and
 `visualize_delivery`. Pass loaded model instances and `"baseline"` in the
 predictor mapping, select a delivery ID, and provide the source video and
-trajectory CSV or DataFrame. The visualizer respects visibility masks, uses
-separate bounce-result coordinates only as a marker, and reports forecast
-error after the corresponding five-frame target horizon has played.
+trajectory CSV or DataFrame. It automatically chooses the forecast origin with
+the most visible targets among complete five-frame horizons; pass
+`origin_frame` to select one manually. Comparison images use a readable 2x3
+layout and report pixel-space ADE. Annotated MP4 export requires FFmpeg with
+`libx264` and uses browser-compatible `yuv420p`; slow-motion factors from 1x to
+8x are supported. Estimated bounce markers appear only from the bounce frame
+onward, using the frame in `bounce_results.json` or the trajectory CSV.
 
 ## Project status
 

@@ -1,8 +1,11 @@
 """Tests for past-only delivery forecasts and video visualization outputs."""
 
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -13,6 +16,7 @@ from src.visualization.trajectory import (
     prepare_delivery_predictions,
     visualize_delivery,
 )
+from src.visualization import trajectory as trajectory_visualization
 
 
 class RecordingPredictor(torch.nn.Module):
@@ -37,7 +41,7 @@ class TrajectoryVisualizationTests(unittest.TestCase):
         rows = []
         for delivery_id in delivery_ids:
             for frame in range(18):
-                visible = int(frame not in {4, 8, 13})
+                visible = int(frame not in {4, 8, 13, 14, 15})
                 rows.append(
                     {
                         "delivery_id": delivery_id,
@@ -138,28 +142,52 @@ class TrajectoryVisualizationTests(unittest.TestCase):
             self._write_video(video_path)
             output_dir = root / "visualizations"
 
-            artifacts = visualize_delivery(
-                video_path,
-                self._trajectory(),
-                {
-                    "Transformer": RecordingPredictor(),
-                    "Baseline": "baseline",
-                },
-                output_dir,
-                delivery_id=2,
-                model_name="Transformer",
-                comparison_frame=9,
-                bounce_results={
-                    "delivery_id": 2,
-                    "estimated_bounce_point": {"x": 28, "y": 22},
-                },
-                slow_motion_factor=2.0,
-            )
+            predictors = {
+                "RNN": RecordingPredictor(),
+                "LSTM": RecordingPredictor(),
+                "Attention-LSTM": RecordingPredictor(),
+                "Transformer": RecordingPredictor(),
+                "Baseline": "baseline",
+            }
+            bounce_results = {
+                "delivery_id": 2,
+                "frame": 9,
+                "estimated_bounce_point": {"x": 28, "y": 22},
+            }
+            with mock.patch(
+                "src.visualization.trajectory._draw_bounce_marker",
+                wraps=trajectory_visualization._draw_bounce_marker,
+            ) as draw_bounce:
+                artifacts = visualize_delivery(
+                    video_path,
+                    self._trajectory(),
+                    predictors,
+                    output_dir,
+                    delivery_id=2,
+                    model_name="Transformer",
+                    bounce_results=bounce_results,
+                    slow_motion_factor=2.0,
+                )
 
             self.assertTrue(artifacts["annotated_video"].is_file())
             self.assertTrue(artifacts["comparison_plot"].is_file())
+            comparison_image = cv2.imread(str(artifacts["comparison_plot"]))
+            self.assertGreaterEqual(comparison_image.shape[1], 3500)
+            self.assertGreaterEqual(comparison_image.shape[0], 2200)
             self.assertEqual(artifacts["delivery_id"], 2)
-            self.assertEqual(set(artifacts["prediction_records"][9]), {"Transformer", "Baseline"})
+            self.assertEqual(artifacts["origin_frame"], 9)
+            self.assertEqual(
+                set(artifacts["prediction_records"][9]),
+                {"RNN", "LSTM", "Attention-LSTM", "Transformer", "Baseline"},
+            )
+            self.assertTrue(
+                all(
+                    record["prediction_error_px"] is not None
+                    for record in artifacts["prediction_records"][9].values()
+                )
+            )
+            self.assertIsNone(draw_bounce.call_args_list[8].args[1])
+            self.assertEqual(draw_bounce.call_args_list[9].args[1], (28.0, 22.0))
 
             capture = cv2.VideoCapture(str(artifacts["annotated_video"]))
             try:
@@ -171,6 +199,60 @@ class TrajectoryVisualizationTests(unittest.TestCase):
                 self.assertEqual(frame.shape[:2], (48, 64))
             finally:
                 capture.release()
+
+            if shutil.which("ffprobe"):
+                probe = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "stream=codec_name,pix_fmt",
+                        "-of",
+                        "default=noprint_wrappers=1:nokey=1",
+                        str(artifacts["annotated_video"]),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(probe.stdout.strip().splitlines(), ["h264", "yuv420p"])
+
+            manual = visualize_delivery(
+                video_path,
+                self._trajectory(),
+                predictors,
+                output_dir / "manual",
+                delivery_id=2,
+                model_name="Transformer",
+                origin_frame=10,
+                bounce_results=bounce_results,
+                slow_motion_factor=8.0,
+            )
+            self.assertEqual(manual["origin_frame"], 10)
+
+            with self.assertRaisesRegex(ValueError, "complete five-frame horizon"):
+                visualize_delivery(
+                    video_path,
+                    self._trajectory(),
+                    predictors,
+                    output_dir / "invalid",
+                    delivery_id=2,
+                    model_name="Transformer",
+                    origin_frame=17,
+                )
+
+    def test_slow_motion_limit_is_eight_times(self):
+        with self.assertRaisesRegex(ValueError, "between 1 and 8"):
+            visualize_delivery(
+                "unused.mp4",
+                self._trajectory(),
+                {"Transformer": RecordingPredictor()},
+                "unused-output",
+                slow_motion_factor=8.1,
+            )
 
 
 if __name__ == "__main__":
