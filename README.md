@@ -33,7 +33,7 @@ Ultralytics, Matplotlib, Plotly, Gradio, Jupyter, and ipykernel.
   encoder trajectory models.
 - `src/visualization/`: 2D trajectory, 3D simulation, and LBW visualizations.
 - `app.py`: Gradio dashboard for delivery analysis, model results, trajectories,
-  and pending DRS integration sections.
+  and clearly qualified DRS demonstrations.
 - `notebooks/`: separate CV, deep-learning, and integration workspaces.
 - `data/`: raw and processed data locations plus the shared trajectory example.
 - `weights/`, `results/`, `tests/`, and `docs/`: model outputs, results, tests,
@@ -151,7 +151,7 @@ onward, using the frame in `bounce_results.json` or the trajectory CSV.
 ### Gradio dashboard
 
 The five dashboard tabs show project status, video analysis, saved model
-comparisons, trajectory analytics, and DRS integration status. Real evaluation
+comparisons, trajectory analytics, and separate DRS demonstrations. Real evaluation
 metrics and synthetic test metrics remain separate. The dashboard reads
 `outputs/delivery_*/trajectory.csv`, metadata and bounce files,
 `outputs/trained_models/`, and the documented metrics CSVs under
@@ -162,9 +162,37 @@ For Google Drive, set `CRICVISION_PROJECT_DIR` to the mounted
 `CricVision-AI` directory before importing `app.py`. Video uploads call
 Bilal's `process_video(video_path, output_dir, delivery_id=1)` when that
 integration is importable or supplied to `build_dashboard()`. Until then,
-upload processing is clearly marked as pending. UltraEdge, Virtual Hot Spot,
-3D trajectory, and LBW sections remain pending until their real analysis
-modules are connected.
+upload processing is clearly marked as pending. Optional initial ball X/Y
+coordinates can be supplied for uploaded clips when the CV pipeline accepts
+`initial_point`/`tracking_point`, or exposes `initialize_tracking()` or
+`initialize_tracker()` and accepts the returned state as a tracking
+initialization argument.
+
+The DRS tab reads the separate `outputs/ultraedge/` folder for
+`original_audio.wav`, `audio_waveform.png`, `spike_detection.png`, and
+`edge_results.json`. Audio-visual timing is compared to the nearest edge of
+`visual_contact_time_range`; a missing or false
+`synchronization_verified` flag is explicitly shown as unverified. The
+dashboard reports saved analysis fields as supplied and does not infer
+confirmed contact.
+
+Virtual Hot Spot assets belong to a separate match and are read from
+`outputs/virtual_hotspot/` (`virtual_hotspot.png` and
+`hotspot_results.json`), independent of the delivery selectors. The original
+reference image may be supplied by a path in that JSON or as
+`original_frame.png`/`original.png` in the folder. To extract it from the
+separate match video, set `CRICVISION_HOTSPOT_VIDEO` to that video's path; the
+JSON should include `reference_frame` or `timestamp_sec`. The UI labels this
+as an RGB-based simulation with manual region selection and Gaussian
+highlighting—not genuine thermal detection or confirmed contact.
+
+The Plotly 3D trajectory maps normalized image coordinates onto a pitch for an
+interactive, replayable illustration. Depth is illustrative and is not
+calibrated physical depth. The experimental LBW panel uses configurable
+normalized image-space wicket alignment and reports only a simulated hit,
+miss, or insufficient data. It is not an official decision and has no
+validated accuracy. Both demonstrations are kept separate from validated
+model metrics.
 
 ## Project status
 

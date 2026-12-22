@@ -54,9 +54,28 @@ real-world result is Transformer ADE **90.02 px** across five deliveries.
 
 - [x] Saad: build the five-tab responsive dashboard with saved-result discovery,
   cached checkpoint loading, video analysis, comparison, and trajectory views.
-- [x] Saad: add pending-only DRS integration sections and upload processing
+- [x] Saad: add DRS integration sections and upload processing
   status for the unavailable `process_video()` integration.
 - [x] Saad: verify initialization without local checkpoints or delivery assets
   and test dynamic metrics discovery.
 - [ ] Saad: run the dashboard against mounted Google Drive checkpoints and all
   five real deliveries.
+
+## Step 14: DRS demonstrations and simulations
+
+- [x] Saad: load saved UltraEdge audio, plots, and JSON results; calculate the
+  audio-spike offset from the visual-contact interval and label unverified
+  synchronization.
+- [x] Saad: display the separate-match RGB-based Virtual Hot Spot output,
+  reference image, selected region, frame, and timestamp without thermal or
+  confirmed-contact claims.
+- [x] Saad: implement an interactive Plotly 3D pitch with both wicket ends,
+  masked observed positions, model predictions, bounce visibility, and replay;
+  document that depth is illustrative and uncalibrated.
+- [x] Saad: implement experimental image-space LBW wicket intersection with
+  configurable stump alignment and explicit insufficient-data behavior.
+- [x] Saad: keep Bilal's `process_video()` import optional and support initial
+  ball-point handoff when the available CV pipeline accepts it.
+- [x] Saad: add regression tests and run the complete local suite.
+- [ ] Saad + Bilal: verify the demonstrations against the actual Drive assets
+  and the final CV pipeline interface; those files are not present locally.

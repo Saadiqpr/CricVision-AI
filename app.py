@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import os
 import re
@@ -20,6 +21,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 
 from src.prediction.predict import load_trained_model, predict_normalized_batch
+from src.visualization.lbw import simulate_lbw
+from src.visualization.simulation_3d import build_trajectory_3d_figure
 from src.visualization.trajectory import (
     load_bounce_event,
     prepare_delivery_predictions,
@@ -475,6 +478,100 @@ def _find_process_video() -> Callable[..., Any] | None:
     return None
 
 
+def _find_tracking_initializer() -> Callable[..., Any] | None:
+    """Find Bilal's optional semi-automatic tracker initialization hook."""
+    for module_name in (
+        "src.computer_vision",
+        "src.computer_vision.pipeline",
+        "src.computer_vision.tracking",
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as error:
+            if error.name == module_name:
+                continue
+            raise
+        for name in ("initialize_tracking", "initialize_tracker"):
+            initializer = getattr(module, name, None)
+            if callable(initializer):
+                return initializer
+    return None
+
+
+def _run_video_processor(
+    processor: Callable[..., Any],
+    video_path: str | Path,
+    output_dir: str | Path,
+    *,
+    delivery_id: int,
+    initial_point: tuple[float, float] | None = None,
+    initializer: Callable[..., Any] | None = None,
+) -> Any:
+    """Invoke an optional CV processor, passing a point only when supported."""
+    parameters = inspect.signature(processor).parameters
+    accepts_kwargs = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    arguments: dict[str, Any] = {"delivery_id": delivery_id}
+    if initial_point is not None:
+        direct_parameter = next(
+            (name for name in ("initial_point", "tracking_point") if name in parameters),
+            None,
+        )
+        if direct_parameter is not None:
+            arguments[direct_parameter] = initial_point
+        elif accepts_kwargs:
+            arguments["initial_point"] = initial_point
+        else:
+            initializer = initializer or _find_tracking_initializer()
+            if initializer is None:
+                raise ValueError(
+                    "This CV pipeline does not support an initial ball point or "
+                    "provide an optional tracking initializer."
+                )
+            initializer_parameters = inspect.signature(initializer).parameters
+            initializer_kwargs: dict[str, Any] = {}
+            if "video_path" in initializer_parameters:
+                initializer_kwargs["video_path"] = str(video_path)
+            if "initial_point" in initializer_parameters:
+                initializer_kwargs["initial_point"] = initial_point
+            elif "point" in initializer_parameters:
+                initializer_kwargs["point"] = initial_point
+            if initializer_kwargs:
+                initialized = initializer(**initializer_kwargs)
+            else:
+                initialized = initializer(str(video_path), initial_point)
+            if initialized is None:
+                raise ValueError("The tracking initializer returned no initialization data.")
+            state_parameter = next(
+                (
+                    name
+                    for name in (
+                        "tracking_initialization",
+                        "tracking_init",
+                        "initial_state",
+                        "tracker",
+                    )
+                    if name in parameters
+                ),
+                None,
+            )
+            if state_parameter is None and accepts_kwargs:
+                state_parameter = "tracking_initialization"
+            if state_parameter is None:
+                raise ValueError(
+                    "The CV processor exposes a tracker initializer but does not "
+                    "accept its initialization result."
+                )
+            arguments[state_parameter] = initialized
+    return processor(
+        str(video_path),
+        str(output_dir),
+        **arguments,
+    )
+
+
 def _resolve_result_path(value: Any, output_dir: Path) -> Path | None:
     if value is None or not isinstance(value, (str, os.PathLike)):
         return None
@@ -642,6 +739,338 @@ def _plot_trajectory_analytics(
     return xy, x_chart, y_chart
 
 
+def _selected_forecast(
+    project_root: Path,
+    deliveries: dict[int, dict[str, Path]],
+    models: dict[str, Path],
+    delivery_id: int,
+    model_name: str,
+    requested_frame: float,
+) -> dict[str, Any]:
+    """Load one visibility-aware prediction window for interactive views."""
+    if delivery_id not in deliveries:
+        raise FileNotFoundError("No processed delivery is selected.")
+    if model_name != "Baseline" and model_name not in models:
+        raise FileNotFoundError("No selected trained model is available.")
+    record = deliveries[delivery_id]
+    width, height = _load_video_dimensions(
+        record["metadata"],
+        _video_for_delivery(project_root, delivery_id),
+    )
+    model = (
+        "baseline"
+        if model_name == "Baseline"
+        else _load_model_once(str(models[model_name].resolve()))
+    )
+    forecasts = prepare_delivery_predictions(
+        record["trajectory"],
+        {model_name: model, "Baseline": "baseline"},
+        width=width,
+        height=height,
+        delivery_id=delivery_id,
+    )
+    if not forecasts:
+        raise ValueError("No complete ten-frame input windows found.")
+    origin = min(
+        forecasts,
+        key=lambda candidate: abs(candidate - int(requested_frame)),
+    )
+    forecast = forecasts[origin][model_name]
+    bounce_path = record["bounce"] if record["bounce"].is_file() else None
+    bounce_point, bounce_frame = load_bounce_event(bounce_path, delivery_id)
+    return {
+        "delivery_id": delivery_id,
+        "model_name": model_name,
+        "origin": origin,
+        "forecast": forecast,
+        "model": model,
+        "bounce_point": bounce_point,
+        "bounce_frame": bounce_frame,
+        "width": width,
+        "height": height,
+    }
+
+
+def _read_result_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if not path.is_file():
+        return None, f"{path.name} not found."
+    try:
+        with path.open(encoding="utf-8") as file:
+            result = json.load(file)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        return None, f"Could not read {path.name}: {error}"
+    if not isinstance(result, dict):
+        return None, f"{path.name} must contain a JSON object."
+    return result, None
+
+
+def _time_range(value: Any) -> tuple[float, float] | None:
+    if isinstance(value, dict):
+        start = next(
+            (value[key] for key in ("start_sec", "start", "min", "from") if key in value),
+            None,
+        )
+        end = next(
+            (value[key] for key in ("end_sec", "end", "max", "to") if key in value),
+            None,
+        )
+        if start is not None and end is not None:
+            try:
+                first, second = float(start), float(end)
+            except (TypeError, ValueError):
+                return None
+            if not np.isfinite([first, second]).all():
+                return None
+            return (min(first, second), max(first, second))
+        value = value.get("time_sec", value.get("timestamp_sec"))
+    if isinstance(value, (list, tuple)):
+        if len(value) == 1:
+            value = value[0]
+        elif len(value) >= 2:
+            try:
+                first, second = float(value[0]), float(value[1])
+            except (TypeError, ValueError):
+                return None
+            if not np.isfinite([first, second]).all():
+                return None
+            return (min(first, second), max(first, second))
+    try:
+        scalar = float(value)
+    except (TypeError, ValueError):
+        if isinstance(value, str):
+            numbers = re.findall(r"(?<![\d.])-?\d+(?:\.\d+)?", value)
+            if len(numbers) >= 2:
+                first, second = float(numbers[0]), float(numbers[1])
+                if not np.isfinite([first, second]).all():
+                    return None
+                return (min(first, second), max(first, second))
+        return None
+    return (scalar, scalar) if np.isfinite(scalar) else None
+
+
+def _display_boolean(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "yes", "1"}:
+            return True
+        if normalized in {"false", "no", "0"}:
+            return False
+    return None
+
+
+def _ultraedge_view(project_root: Path) -> tuple[Any, Any, Any, Any, str, str]:
+    folder = project_root / "outputs" / "ultraedge"
+    audio = folder / "original_audio.wav"
+    waveform = folder / "audio_waveform.png"
+    spikes = folder / "spike_detection.png"
+    result, json_error = _read_result_json(folder / "edge_results.json")
+    available = [
+        path.name
+        for path in (audio, waveform, spikes)
+        if path.is_file()
+    ]
+    status_parts = [f"Available assets: {', '.join(available)}" if available else "No UltraEdge assets found."]
+    if json_error:
+        status_parts.append(json_error)
+    else:
+        status_parts.append("Loaded edge_results.json.")
+
+    timing_message = "Audio-visual timing difference unavailable."
+    if result is not None:
+        spike_detected = _display_boolean(result.get("audio_spike_detected"))
+        raw_spike_time = result.get("audio_spike_time_sec")
+        try:
+            spike_time = float(raw_spike_time)
+        except (TypeError, ValueError):
+            spike_time = None
+        if spike_time is not None and not np.isfinite(spike_time):
+            spike_time = None
+        visual_range = _time_range(result.get("visual_contact_time_range"))
+        verified = _display_boolean(result.get("synchronization_verified"))
+        if spike_detected is False:
+            timing_message = "No audio spike is marked as detected; timing difference unavailable."
+        elif spike_time is not None and visual_range is not None:
+            start, end = visual_range
+            delta = max(start - spike_time, 0.0, spike_time - end)
+            relation = (
+                "audio spike falls within the visual interval"
+                if delta == 0
+                else "absolute offset from the nearest visual-interval edge"
+            )
+            timing_message = (
+                f"**Audio–visual timing difference:** {delta:.3f} sec "
+                f"({relation})."
+            )
+        else:
+            timing_message = "Audio-visual timing difference unavailable: spike time or visual interval is missing."
+        verification_text = (
+            "Synchronization is marked verified in the saved analysis."
+            if verified is True
+            else "Synchronization is **UNVERIFIED**; this timing comparison is not proof of contact."
+        )
+        timing_message = f"{timing_message}\n\n{verification_text}"
+        if result.get("contact_status") is not None:
+            timing_message += (
+                "\n\nRecorded contact status (analysis output, not confirmed contact): "
+                f"`{result['contact_status']}`."
+            )
+    return (
+        str(audio) if audio.is_file() else None,
+        str(waveform) if waveform.is_file() else None,
+        str(spikes) if spikes.is_file() else None,
+        result,
+        "  \n".join(status_parts),
+        timing_message,
+    )
+
+
+def _path_from_result(
+    result: dict[str, Any],
+    keys: tuple[str, ...],
+    project_root: Path,
+    folder: Path,
+) -> Path | None:
+    for key in keys:
+        value = result.get(key)
+        if not isinstance(value, (str, os.PathLike)) or not str(value).strip():
+            continue
+        requested = Path(value).expanduser()
+        candidates = (
+            (requested,)
+            if requested.is_absolute()
+            else (folder / requested, project_root / requested)
+        )
+        match = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if match is not None:
+            return match
+    return None
+
+
+def _hotspot_view(project_root: Path) -> tuple[Any, Any, Any, str, str]:
+    folder = project_root / "outputs" / "virtual_hotspot"
+    result, json_error = _read_result_json(folder / "hotspot_results.json")
+    highlighted = folder / "virtual_hotspot.png"
+    original: Path | None = None
+    status_parts: list[str] = []
+    summary = (
+        "RGB-based simulation using manual region selection and Gaussian highlighting. "
+        "This is not genuine thermal detection or confirmed contact."
+    )
+    if result is not None:
+        original = _path_from_result(
+            result,
+            (
+                "original_frame_path",
+                "original_image_path",
+                "original_image",
+                "source_frame_path",
+                "reference_image",
+                "frame_path",
+            ),
+            project_root,
+            folder,
+        )
+        reference_frame = result.get("reference_frame", result.get("frame"))
+        timestamp = result.get(
+            "timestamp_sec",
+            result.get("reference_timestamp_sec", result.get("time_sec")),
+        )
+        if original is None:
+            original = next(
+                (
+                    candidate
+                    for candidate in (
+                        folder / "original_frame.png",
+                        folder / "original.png",
+                        folder / "reference_frame.png",
+                    )
+                    if candidate.is_file()
+                ),
+                None,
+            )
+        if original is None:
+            source_video = _path_from_result(
+                result,
+                ("video_path", "source_video", "original_video_path", "match_video"),
+                project_root,
+                folder,
+            )
+            configured_video = os.environ.get("CRICVISION_HOTSPOT_VIDEO")
+            if source_video is None and configured_video:
+                candidate = Path(configured_video).expanduser()
+                if not candidate.is_absolute():
+                    candidate = project_root / candidate
+                if candidate.is_file():
+                    source_video = candidate
+            if source_video is None:
+                source_video = next(
+                    (
+                        candidate
+                        for candidate in (
+                            folder / "match_video.mp4",
+                            folder / "source_video.mp4",
+                            project_root / "data" / "raw_videos" / "hotspot_match.mp4",
+                        )
+                        if candidate.is_file()
+                    ),
+                    None,
+                )
+            if source_video is not None and (reference_frame is not None or timestamp is not None):
+                capture = cv2.VideoCapture(str(source_video))
+                try:
+                    fps = float(capture.get(cv2.CAP_PROP_FPS))
+                    if reference_frame is not None:
+                        frame_index = max(0, int(reference_frame))
+                    elif fps > 0:
+                        frame_index = max(0, round(float(timestamp) * fps))
+                    else:
+                        frame_index = 0
+                    capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+                    success, image = capture.read()
+                    if success:
+                        original_path = folder / "dashboard_reference_frame.png"
+                        folder.mkdir(parents=True, exist_ok=True)
+                        if cv2.imwrite(str(original_path), image):
+                            original = original_path
+                except (TypeError, ValueError, OSError, cv2.error):
+                    original = None
+                finally:
+                    capture.release()
+        region = result.get("estimated_region", result.get("region", "Unavailable"))
+        summary += (
+            f"\n\n**Estimated region:** `{region}`  \n"
+            f"**Reference frame:** `{reference_frame if reference_frame is not None else 'Unavailable'}`  \n"
+            f"**Timestamp:** `{timestamp if timestamp is not None else 'Unavailable'}`"
+        )
+        status_parts.append("Loaded hotspot_results.json.")
+    elif json_error:
+        status_parts.append(json_error)
+    status_parts.append(
+        "Separate match reference frame loaded."
+        if original is not None
+        else (
+            "Original frame unavailable. Provide a reference image or configure "
+            "CRICVISION_HOTSPOT_VIDEO for the separate match video."
+        )
+    )
+    status_parts.append(
+        "Highlighted image available."
+        if highlighted.is_file()
+        else "virtual_hotspot.png not found."
+    )
+    return (
+        str(original) if original else None,
+        str(highlighted) if highlighted.is_file() else None,
+        result,
+        "  \n".join(status_parts),
+        summary,
+    )
+
+
 def build_dashboard(
     project_root: str | Path | None = None,
     *,
@@ -754,6 +1183,22 @@ def build_dashboard(
                         label="Upload new cricket video (optional)",
                     )
                 with gr.Row():
+                    initial_ball_x = gr.Number(
+                        value=None,
+                        label="Initial ball X in uploaded video (optional)",
+                        precision=2,
+                    )
+                    initial_ball_y = gr.Number(
+                        value=None,
+                        label="Initial ball Y in uploaded video (optional)",
+                        precision=2,
+                    )
+                gr.Markdown(
+                    "For optional semi-automatic tracking, enter both pixel coordinates "
+                    "from the uploaded video's first frame. This is passed only when "
+                    "Bilal's available CV pipeline supports it."
+                )
+                with gr.Row():
                     video_model = gr.Dropdown(
                         choices=model_choices,
                         value=initial_model,
@@ -782,6 +1227,8 @@ def build_dashboard(
                     upload_path: str | None,
                     model_name: str | None,
                     slow_factor: float,
+                    initial_x: float | None,
+                    initial_y: float | None,
                 ):
                     source_video: Path | None = None
                     trajectory_path: Path | None = None
@@ -818,10 +1265,21 @@ def build_dashboard(
                             output_dir.mkdir(parents=True, exist_ok=True)
                             source_video = output_dir / f"input{upload.suffix.lower() or '.mp4'}"
                             shutil.copy2(upload, source_video)
-                            processing_result = video_processor(
-                                str(source_video),
-                                str(output_dir),
+                            if (initial_x is None) != (initial_y is None):
+                                raise ValueError(
+                                    "Provide both initial ball coordinates, or leave both blank."
+                                )
+                            initial_point = (
+                                (float(initial_x), float(initial_y))
+                                if initial_x is not None and initial_y is not None
+                                else None
+                            )
+                            processing_result = _run_video_processor(
+                                video_processor,
+                                source_video,
+                                output_dir,
                                 delivery_id=delivery_id,
+                                initial_point=initial_point,
                             )
                             if not isinstance(processing_result, dict):
                                 raise ValueError(
@@ -850,6 +1308,10 @@ def build_dashboard(
                                     "Prediction error unavailable.",
                                 )
                         else:
+                            if initial_x is not None or initial_y is not None:
+                                raise ValueError(
+                                    "Initial ball coordinates apply to uploaded videos only."
+                                )
                             delivery_id = _delivery_id_from_choice(delivery_choice)
                             if delivery_id is None or delivery_id not in deliveries:
                                 raise FileNotFoundError(
@@ -938,7 +1400,14 @@ def build_dashboard(
 
                 analyze_button.click(
                     analyze_delivery,
-                    inputs=[delivery_input, upload_input, video_model, slow_motion],
+                    inputs=[
+                        delivery_input,
+                        upload_input,
+                        video_model,
+                        slow_motion,
+                        initial_ball_x,
+                        initial_ball_y,
+                    ],
                     outputs=[
                         analysis_status,
                         original_video,
@@ -1073,34 +1542,23 @@ def build_dashboard(
                             raise FileNotFoundError("No processed delivery is selected.")
                         if model_name not in models:
                             raise FileNotFoundError("No selected trained model is available.")
-                        record = deliveries[delivery_id]
-                        width, height = _load_video_dimensions(
-                            record["metadata"],
-                            _video_for_delivery(root, delivery_id),
-                        )
-                        model = _load_model_once(str(models[model_name].resolve()))
-                        forecasts = prepare_delivery_predictions(
-                            record["trajectory"],
-                            {model_name: model, "Baseline": "baseline"},
-                            width=width,
-                            height=height,
-                            delivery_id=delivery_id,
-                        )
-                        if not forecasts:
-                            raise ValueError("No complete ten-frame input windows found.")
-                        origin = min(
-                            forecasts,
-                            key=lambda candidate: abs(candidate - int(frame_value)),
-                        )
-                        selected_forecast = forecasts[origin][model_name]
-                        point, bounce_frame = load_bounce_event(
-                            record["bounce"] if record["bounce"].is_file() else None,
+                        selected = _selected_forecast(
+                            root,
+                            deliveries,
+                            models,
                             delivery_id,
+                            model_name,
+                            frame_value,
                         )
+                        width = selected["width"]
+                        height = selected["height"]
+                        origin = selected["origin"]
+                        selected_forecast = selected["forecast"]
+                        model = selected["model"]
                         xy, x_chart, y_chart = _plot_trajectory_analytics(
                             selected_forecast,
-                            point,
-                            bounce_frame,
+                            selected["bounce_point"],
+                            selected["bounce_frame"],
                         )
                         attention_file = None
                         attention_message = "Attention map unavailable for this model."
@@ -1178,31 +1636,257 @@ def build_dashboard(
 
             with gr.Tab("DRS Simulation"):
                 gr.Markdown(
-                    "DRS integrations are shown only when supported by real project "
-                    "outputs. No unavailable signal or decision is simulated."
+                    "These demonstrations are separate from validated model metrics. "
+                    "Saved UltraEdge and Virtual Hot Spot outputs are displayed as "
+                    "provided; neither confirms contact or a review outcome."
+                )
+                ultraedge_initial = _ultraedge_view(root)
+                gr.Markdown("## UltraEdge — saved audio analysis")
+                ultraedge_refresh = gr.Button("Refresh DRS demonstration files")
+                with gr.Row():
+                    ultraedge_audio = gr.Audio(
+                        value=ultraedge_initial[0],
+                        type="filepath",
+                        label="Original audio",
+                        interactive=False,
+                    )
+                    with gr.Column():
+                        ultraedge_waveform = gr.Image(
+                            value=ultraedge_initial[1],
+                            type="filepath",
+                            label="Audio waveform",
+                        )
+                        ultraedge_spikes = gr.Image(
+                            value=ultraedge_initial[2],
+                            type="filepath",
+                            label="Spike detection",
+                        )
+                ultraedge_status = gr.Markdown(ultraedge_initial[4])
+                ultraedge_timing = gr.Markdown(ultraedge_initial[5])
+                ultraedge_results = gr.JSON(
+                    value=ultraedge_initial[3],
+                    label="Recorded edge analysis (source JSON)",
+                )
+
+                hotspot_initial = _hotspot_view(root)
+                gr.Markdown("## Virtual Hot Spot — separate match demonstration")
+                gr.Markdown(
+                    "RGB-based simulation using manual region selection and Gaussian "
+                    "highlighting; not genuine thermal detection or confirmed contact."
                 )
                 with gr.Row():
-                    gr.HTML(
-                        '<div class="drs-card"><h3>UltraEdge</h3>'
-                        '<span class="pending-pill">Pending integration</span>'
-                        "<p>Requires synchronized audio and ball-contact analysis.</p></div>"
+                    hotspot_original = gr.Image(
+                        value=hotspot_initial[0],
+                        type="filepath",
+                        label="Original reference frame from separate match",
                     )
-                    gr.HTML(
-                        '<div class="drs-card"><h3>Virtual Hot Spot</h3>'
-                        '<span class="pending-pill">Pending integration</span>'
-                        "<p>Thermal/contact evidence is not available in the current pipeline.</p></div>"
+                    hotspot_highlighted = gr.Image(
+                        value=hotspot_initial[1],
+                        type="filepath",
+                        label="RGB-highlighted simulation",
                     )
+                hotspot_status = gr.Markdown(hotspot_initial[3])
+                hotspot_summary = gr.Markdown(hotspot_initial[4])
+                hotspot_results = gr.JSON(
+                    value=hotspot_initial[2],
+                    label="Recorded Hot Spot analysis (source JSON)",
+                )
+
+                def refresh_drs_views():
+                    return (*_ultraedge_view(root), *_hotspot_view(root))
+
+                ultraedge_refresh.click(
+                    refresh_drs_views,
+                    outputs=[
+                        ultraedge_audio,
+                        ultraedge_waveform,
+                        ultraedge_spikes,
+                        ultraedge_results,
+                        ultraedge_status,
+                        ultraedge_timing,
+                        hotspot_original,
+                        hotspot_highlighted,
+                        hotspot_results,
+                        hotspot_status,
+                        hotspot_summary,
+                    ],
+                )
+
+                gr.Markdown("## Interactive 3D trajectory and replay")
+                gr.Markdown(
+                    "Depth is illustrative and not calibrated from camera geometry. "
+                    "Choose **Replay** in the Plotly chart to animate the observed and predicted path."
+                )
+                simulation_models = [*model_choices, "Baseline"]
                 with gr.Row():
-                    gr.HTML(
-                        '<div class="drs-card"><h3>Illustrative 3D trajectory</h3>'
-                        '<span class="pending-pill">Pending integration</span>'
-                        "<p>The 3D visualization module has no implemented renderer yet.</p></div>"
+                    simulation_delivery = gr.Dropdown(
+                        choices=delivery_choices,
+                        value=initial_delivery,
+                        label="Simulation delivery",
                     )
-                    gr.HTML(
-                        '<div class="drs-card"><h3>LBW simulation</h3>'
-                        '<span class="pending-pill">Pending integration</span>'
-                        "<p>No calibrated pitch, impact, or wicket geometry is connected.</p></div>"
+                    simulation_model = gr.Dropdown(
+                        choices=simulation_models,
+                        value=initial_model if initial_model else (
+                            "Baseline" if delivery_choices else None
+                        ),
+                        label="Simulation model",
                     )
+                    simulation_frame = gr.Slider(
+                        minimum=0,
+                        maximum=_max_delivery_frame(deliveries),
+                        value=0,
+                        step=1,
+                        label="Forecast origin frame",
+                    )
+                lbw_alignment = gr.Slider(
+                    minimum=0.2,
+                    maximum=0.8,
+                    value=0.5,
+                    step=0.01,
+                    label="Illustrative stump alignment (normalized image X)",
+                )
+                simulation_button = gr.Button(
+                    "Generate 3D and LBW simulations",
+                    variant="primary",
+                )
+                simulation_status = gr.Markdown()
+                simulation_3d_plot = gr.Plot(label="Approximate 3D trajectory")
+                gr.Markdown(
+                    "## Experimental LBW simulation\n"
+                    "Uses configurable, normalized image-space wicket geometry. "
+                    "It is not an official LBW decision and has no validated accuracy."
+                )
+                lbw_result = gr.JSON(label="Illustrative simulation output")
+                lbw_plot = gr.Plot(label="Predicted path and illustrative wicket geometry")
+
+                def update_simulation_frame_range(delivery_choice: str | None):
+                    delivery_id = _delivery_id_from_choice(delivery_choice)
+                    if delivery_id not in deliveries:
+                        return gr.update(minimum=0, maximum=1, value=0, step=1)
+                    try:
+                        maximum = int(
+                            pd.read_csv(deliveries[delivery_id]["trajectory"])["frame"].max()
+                        )
+                    except (OSError, ValueError, KeyError, pd.errors.ParserError):
+                        maximum = 0
+                    return gr.update(
+                        minimum=0,
+                        maximum=max(maximum, 1),
+                        value=0,
+                        step=1,
+                    )
+
+                simulation_delivery.change(
+                    update_simulation_frame_range,
+                    inputs=[simulation_delivery],
+                    outputs=[simulation_frame],
+                )
+
+                def show_drs_simulation(
+                    delivery_choice: str | None,
+                    model_name: str | None,
+                    frame_value: float,
+                    stump_alignment: float,
+                ):
+                    try:
+                        delivery_id = _delivery_id_from_choice(delivery_choice)
+                        if delivery_id is None:
+                            raise FileNotFoundError("No simulation delivery is selected.")
+                        if not model_name:
+                            raise FileNotFoundError("No simulation model is selected.")
+                        selected = _selected_forecast(
+                            root,
+                            deliveries,
+                            models,
+                            delivery_id,
+                            model_name,
+                            frame_value,
+                        )
+                        forecast = selected["forecast"]
+                        width, height = selected["width"], selected["height"]
+                        scale = np.asarray([width - 1, height - 1], dtype=np.float32)
+                        observed_pixels = np.asarray(
+                            forecast["input_coordinates"],
+                            dtype=np.float32,
+                        )
+                        observed_mask = np.asarray(forecast["input_mask"], dtype=bool)
+                        observed_normalized = np.zeros_like(observed_pixels)
+                        observed_normalized[observed_mask] = (
+                            observed_pixels[observed_mask] / scale
+                        )
+                        predicted_normalized = np.asarray(
+                            forecast["predicted_coordinates"],
+                            dtype=np.float32,
+                        ) / scale
+                        bounce_point = selected["bounce_point"]
+                        bounce_frame = selected["bounce_frame"]
+                        if bounce_point is None or bounce_frame is None:
+                            normalized_bounce = None
+                            visible_bounce_frame = None
+                        else:
+                            normalized_bounce = (
+                                float(bounce_point[0] / (width - 1)),
+                                float(bounce_point[1] / (height - 1)),
+                            )
+                            visible_bounce_frame = int(bounce_frame)
+                        figure_3d = build_trajectory_3d_figure(
+                            observed_normalized,
+                            observed_mask,
+                            predicted_normalized,
+                            observed_frames=forecast["input_frames"],
+                            predicted_frames=forecast["actual_frames"],
+                            bounce_point=normalized_bounce,
+                            bounce_frame=visible_bounce_frame,
+                            delivery_id=delivery_id,
+                            model_name=model_name,
+                        )
+                        lbw_output, figure_lbw = simulate_lbw(
+                            predicted_normalized,
+                            stump_alignment=float(stump_alignment),
+                        )
+                        status = (
+                            f"Delivery {delivery_id:02d}, {model_name}, forecast origin "
+                            f"frame {selected['origin']}. Coordinates are normalized "
+                            "from observed inputs and model predictions only."
+                        )
+                        return status, figure_3d, lbw_output, figure_lbw
+                    except (
+                        FileNotFoundError,
+                        KeyError,
+                        OSError,
+                        TypeError,
+                        ValueError,
+                        RuntimeError,
+                    ) as error:
+                        blank = _empty_figure(str(error))
+                        return (
+                            f"**Simulation unavailable:** {error}",
+                            blank,
+                            {
+                                "status": "insufficient data",
+                                "reason": str(error),
+                                "disclaimer": (
+                                    "Illustrative only; not an official LBW decision."
+                                ),
+                            },
+                            blank,
+                        )
+
+                simulation_button.click(
+                    show_drs_simulation,
+                    inputs=[
+                        simulation_delivery,
+                        simulation_model,
+                        simulation_frame,
+                        lbw_alignment,
+                    ],
+                    outputs=[
+                        simulation_status,
+                        simulation_3d_plot,
+                        lbw_result,
+                        lbw_plot,
+                    ],
+                )
 
     return app
 
